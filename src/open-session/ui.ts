@@ -138,7 +138,8 @@ export class GroupedList implements Component {
   }
 
   private get effectiveMaxVisible(): number {
-    return this.showDescriptions ? Math.max(1, Math.floor(this.maxVisible / 2)) : this.maxVisible;
+    const base = this.showDescriptions ? Math.max(1, Math.floor(this.maxVisible / 2)) : this.maxVisible;
+    return this.confirming ? Math.max(1, base - 3) : base;
   }
 
   private ensureVisible(): void {
@@ -192,9 +193,13 @@ export class GroupedList implements Component {
       if (data === "y" || this.kb.matches(data, "tui.select.confirm")) {
         const target = this.deleteTarget!;
         const label = this.deleteLabel;
+        const deletedIdx = this.selected;
         this.confirming = false;
         this.deleteTarget = null;
         this.onDelete?.(target, label).then(() => {
+          const maxIdx = this.itemRowIdx.length - 1;
+          this.selected = Math.min(deletedIdx, Math.max(0, maxIdx));
+          this.ensureVisible();
           this.requestRender?.();
         });
       } else if (data === "n" || this.kb.matches(data, "tui.select.cancel")) {
@@ -210,6 +215,7 @@ export class GroupedList implements Component {
         this.confirming = true;
         this.deleteTarget = row.value;
         this.deleteLabel = row.label;
+        this.ensureVisible();
         this.requestRender?.();
       }
       return;

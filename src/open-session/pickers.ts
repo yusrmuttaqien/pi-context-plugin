@@ -186,7 +186,7 @@ export async function pickSession(ctx: ExtensionContext, currentFile: string | n
       pushed = true;
     }
     return await ctx.ui.custom<string | null>((tui, theme, keybindings, done) => {
-      const maxVisible = Math.max(5, Math.floor(tui.terminal.rows * 0.8) - 5);
+      const maxVisible = Math.max(5, Math.floor(tui.terminal.rows * 0.8) - 8);
       const styles: ListStyles = {
         header: (t) => theme.bold(theme.fg("muted", t)),
         selected: (t) => theme.fg("accent", t),
