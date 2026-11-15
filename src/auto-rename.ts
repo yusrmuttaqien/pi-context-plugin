@@ -35,6 +35,12 @@ import { buildRenameInstruction } from "./prompts.js";
 
 const RENAME_CUSTOM_TYPE = "auto-rename";
 const RENAME_TOOL = "set_session_name";
+/**
+ * CustomEntry type used to persist the per-session paused flag. A CustomEntry
+ * does NOT participate in LLM context (unlike custom_message), so it is an
+ * invisible per-session state marker. The latest entry of this type wins.
+ */
+const PAUSED_CUSTOM_TYPE = "auto-rename-paused";
 
 interface RenameState {
   /** Total non-rename boundaries seen this session. */
@@ -43,6 +49,29 @@ interface RenameState {
   pendingRename: boolean;
   /** True after a successful one-shot rename (for refreshTurns=0). */
   hasRenamed: boolean;
+  /**
+   * Whether auto-rename is paused for this session. Persisted via a
+   * CustomEntry so it survives reloads and session switches. Pausing blocks
+   * NEW rename rounds; an in-flight rename (pendingRename) still completes.
+   */
+  paused: boolean;
+}
+
+/**
+ * Read the latest persisted pause flag from the session file. The most recent
+ * CustomEntry of PAUSED_CUSTOM_TYPE wins. Returns false (not paused) when there
+ * is none, so a fresh session starts unpaused.
+ */
+function readPausedFlag(sm: any): boolean {
+  const entries = sm?.getEntries?.();
+  if (!Array.isArray(entries)) return false;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const e = entries[i];
+    if (e?.type === "custom" && e.customType === PAUSED_CUSTOM_TYPE) {
+      return e.data?.paused === true;
+    }
+  }
+  return false;
 }
 
 /**
@@ -181,7 +210,62 @@ function tryPhysicalRemoval(
 }
 
 export function registerAutoRename(pi: ExtensionAPI): void {
-  const state: RenameState = { boundaries: 0, pendingRename: false, hasRenamed: false };
+  const state: RenameState = {
+    boundaries: 0,
+    pendingRename: false,
+    hasRenamed: false,
+    // Restored from the persisted flag in session_start (below).
+    paused: false,
+  };
+
+  // Restore the persisted pause flag for this session (survives reload/switch).
+  // ctx.sessionManager is available here; pi (the factory arg) is not.
+  pi.on("session_start", (_event, ctx) => {
+    state.paused = readPausedFlag(ctx.sessionManager);
+    syncStatus(ctx);
+  });
+
+  // Reflect the pause state in the footer/status bar. Shown only while paused
+  // (cleared when active) so it doesn't clutter the bar during normal use.
+  const syncStatus = (ctx: { ui: { setStatus: (k: string, t: string | undefined) => void } }) => {
+    ctx.ui.setStatus("auto-rename", state.paused ? "rename: off" : undefined);
+  };
+
+  // Toggle (or set) the per-session pause flag. Persists via appendEntry so it
+  // survives reloads and session switches. Returns the new state.
+  const setPaused = (next: boolean): boolean => {
+    state.paused = next;
+    pi.appendEntry(PAUSED_CUSTOM_TYPE, { paused: next });
+    return next;
+  };
+
+  // Per-session auto-rename toggle. No arg = toggle; on/off/status = explicit.
+  pi.registerCommand("auto-rename", {
+    description:
+      "Toggle auto-rename for this session (on/off/status). Pausing blocks new " +
+      "renames; an in-flight rename still completes.",
+    handler: async (args, ctx) => {
+      const arg = (args ?? "").trim().toLowerCase();
+      let next: boolean;
+      if (arg === "on") next = false;
+      else if (arg === "off") next = true;
+      else if (arg === "status" || arg === "state") {
+        ctx.ui.notify(
+          state.paused ? "Auto-rename: paused." : "Auto-rename: active.",
+          "info",
+        );
+        return;
+      } else {
+        next = !state.paused;
+      }
+      setPaused(next);
+      syncStatus(ctx);
+      ctx.ui.notify(
+        next ? "Auto-rename paused." : "Auto-rename resumed.",
+        "info",
+      );
+    },
+  });
 
   // Zero-line component: an empty Text renders no rows, which makes the
   // self-shell tool row collapse entirely (see ToolExecutionComponent).
@@ -282,6 +366,10 @@ export function registerAutoRename(pi: ExtensionAPI): void {
     // --- Decide whether to force a rename ---
     // Rename follow-up settles do not count as boundaries.
     state.boundaries++;
+
+    // Paused: block new rename rounds. (An in-flight rename is handled above,
+    // before this point, so it still completes.)
+    if (state.paused) return;
 
     if (refreshTurns === 0) {
       // One-shot: only at first boundary, and only once.

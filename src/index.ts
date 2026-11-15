@@ -18,12 +18,12 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerOpenSession, registerCloseSession, registerEmptySessionCleanup } from "./open-session";
 import { scaffoldSettings } from "./settings";
-// import { registerAutoRename } from "./auto-rename";
+import { registerAutoRename } from "./auto-rename";
 
 export default function (pi: ExtensionAPI) {
 	scaffoldSettings();
 	registerOpenSession(pi);
 	registerCloseSession(pi);
 	registerEmptySessionCleanup(pi);
-	// registerAutoRename(pi);
+	registerAutoRename(pi);
 }
