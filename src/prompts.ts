@@ -22,32 +22,27 @@ export function buildRulesReminder(rules: string, preamble: string): string {
 // --- Auto-rename ---
 
 /**
- * Build the injected auto-rename instruction.
+ * Build the auto-rename instruction appended to the replayed request.
  *
- * The model's live context (the whole conversation) is already in front of
- * this; only this instruction is new input, so the call is a prefix-cache hit.
- *
- * It arrives as a user-role custom message (the settle boundary cannot emit a
- * system message), so the leading line frames it as an automated system
- * directive rather than a request to answer — otherwise the model second-guesses
- * it in its thinking. It enforces a "context: latest action" name format and,
- * when a name already exists, hands it to the model to refine rather than
- * invent from scratch.
+ * This runs out-of-band: the whole conversation is already in front of the model
+ * (it is the captured request's prefix), so only this instruction is new input — a
+ * prefix-cache hit. The model has no tool to call here, so it is told to answer with
+ * ONLY the name, on one line; the leading line frames it as an automated directive so
+ * the model does not treat it as a user message to reply to. It enforces a
+ * "context: latest action" name format and, when a name already exists, hands it to
+ * the model to refine rather than invent from scratch.
  */
-export function buildRenameInstruction(
-	currentName: string | undefined,
-	prefix: string,
-): string {
+export function buildRenameInstruction(currentName: string | undefined): string {
 	const current = currentName
-		? `Current name: "${currentName}". If it still fits the current work, pass that same name back; otherwise refine it to the current state.\n`
+		? `Current name: "${currentName}". If it still fits the current work, keep that same name; otherwise refine it to the current state.\n`
 		: "";
 
 	return (
-		`${prefix ? prefix + "\n" : ""}` +
-		`[Session auto-naming — automated system directive, not a user request. Apply it; do not reply to it or comment on it.]\n` +
+		`[Session auto-naming — automated system directive, not a user request. Do not reply to it as if it were a user message.]\n` +
 		`Update the session name to reflect the current work.\n` +
 		`Use the format "context: latest action": the overall topic, then what is being worked on right now. If the topic has shifted, use the new topic, not the original.\n` +
 		`${current}` +
-		`You must call set_session_name exactly once, with a concise name (5-10 words, no quotes). Always call it, even if the name already fits (pass the same name back). Do not reply with any text, and do not call any other tool.`
+		`Reason briefly, then reply with ONLY this JSON object — no prose, no code fence, nothing after it:\n` +
+		`{"name": "<the new name, 5-10 words, no quotes>"}`
 	);
 }

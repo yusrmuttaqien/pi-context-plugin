@@ -6,7 +6,7 @@
  *
  * The config is namespaced by feature:
  *   {
- *     "autorename": { instructionPrefix, runAfterFirstTurn, refreshTurns, removeEntries },
+ *     "autorename": { runAfterFirstTurn, refreshTurns, debug },
  *     "nudge": { everyNTurns, runOnFirstMessage, preamble, overrideRulesFile, rulesFallback, rulesFile }
  *   }
  *
@@ -30,13 +30,6 @@ export const SETTINGS_PATH = settingsPath();
 
 export interface AutorenameSettings {
 	/**
-	 * Prepended to the injected auto-rename instruction (not the system
-	 * prompt). Use it to add a directive or codeword to the forced rename
-	 * round, e.g. a thinking-level hint. Empty string = no injection
-	 * (default).
-	 */
-	instructionPrefix: string;
-	/**
 	 * Rename after the first settled turn, in addition to the periodic
 	 * `refreshTurns` schedule. Default: true.
 	 */
@@ -47,12 +40,10 @@ export interface AutorenameSettings {
 	 */
 	refreshTurns: number;
 	/**
-	 * Physically remove the forced rename entries from the session file at
-	 * the follow-up settle (preferred — they vanish from the TUI and model
-	 * context entirely). When the block can't be safely removed, falls back
-	 * to context_edit masking. Default: true.
+	 * Show a per-request breakdown of each rename (prefill / think / respond
+	 * tokens, finish reason, wall time) as a notification. Default: false.
 	 */
-	removeEntries: boolean;
+	debug: boolean;
 }
 
 export interface NudgeSettings {
@@ -103,10 +94,9 @@ export interface ContextPluginSettings {
 
 export const DEFAULT_SETTINGS: ContextPluginSettings = {
 	autorename: {
-		instructionPrefix: "",
 		runAfterFirstTurn: true,
 		refreshTurns: 5,
-		removeEntries: true,
+		debug: false,
 	},
 	nudge: {
 		everyNTurns: 10,
@@ -158,10 +148,6 @@ function normalize(raw: Record<string, unknown>): ContextPluginSettings {
 
 	return {
 		autorename: {
-			instructionPrefix: coerceString(
-				autorenameRaw.instructionPrefix,
-				DEFAULT_SETTINGS.autorename.instructionPrefix,
-			),
 			runAfterFirstTurn: coerceBoolean(
 				autorenameRaw.runAfterFirstTurn,
 				DEFAULT_SETTINGS.autorename.runAfterFirstTurn,
@@ -170,10 +156,7 @@ function normalize(raw: Record<string, unknown>): ContextPluginSettings {
 				autorenameRaw.refreshTurns ?? raw.autonameRefreshTurns,
 				DEFAULT_SETTINGS.autorename.refreshTurns,
 			),
-			removeEntries: coerceBoolean(
-				autorenameRaw.removeEntries,
-				DEFAULT_SETTINGS.autorename.removeEntries,
-			),
+			debug: coerceBoolean(autorenameRaw.debug, DEFAULT_SETTINGS.autorename.debug),
 		},
 		nudge: {
 			everyNTurns: coercePositiveInt(

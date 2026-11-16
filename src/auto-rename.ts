@@ -1,495 +1,406 @@
 /**
- * Auto-rename: ghost-forced session naming.
+ * Out-of-band session auto-rename.
  *
- * Uses the same inject → force → harvest → mask pattern as Ghost-Fold:
- * 1. At a configured boundary interval, inject a hidden `custom_message`
- *    requesting the model to call `set_session_name`.
- * 2. `continue: true` forces one extra model round.
- * 3. At the follow-up settle, detect the tool call, harvest the name,
- *    call `pi.setSessionName()`, and mask the forced trio via `context_edit`.
+ * On a turn boundary, when a trigger fires (the first turn, or every N turns), ask the model
+ * to name the session. The conversation is rebuilt from the session with Pi's own converter
+ * (up to the leaf captured at request time, i.e. before this turn's reply) and one naming
+ * instruction appended, so the prefix is byte-identical to the live turn and the server's
+ * prefix cache covers the whole history: the rename costs only the appended instruction plus
+ * a short answer. The request is out-of-band: a separate, fire-and-forget call through Pi's
+ * model registry that never touches the live session, so there is nothing to hide or clean
+ * up. A new user message, a restart, or a model change aborts an in-flight rename.
  *
- * Keeping the forced round out of the TUI and future model context:
- * - `set_session_name` returns `terminate: true`, so the agent loop stops
- *   after the tool result and the model never emits a follow-up assistant
- *   message for the rename turn.
- * - The tool uses a self shell with empty call/result renderers, so its
- *   row renders zero lines (live, streaming, and on session resume).
- * - A `message_end` handler strips text/thinking from the forced assistant
- *   message while the rename is pending; extensions emit before the TUI
- *   listener and the replacement mutates the same object the TUI renders,
- *   so the bubble collapses to zero lines.
- * - The `context_edit` mask omits the injected message, the forced
- *   assistant message, and the tool result from future model context.
- *
- * Config: `autorename.runAfterFirstTurn` / `autorename.refreshTurns` in
- * pi-context-plugin-config.json.
- *   0 = one-shot (first boundary only)
- *   N = every N boundaries
+ * The transport is adapted from pi-prefix-cache-compaction (registry.streamSimple + an
+ * onPayload overlay of the captured system / tools / thinking, request-time auth) so this
+ * plugin has no dependency on that plugin.
  */
-
-import { Type } from "typebox";
-import { promises as fs } from "node:fs";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
-import { loadSettings } from "./settings.js";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { buildSessionContext, convertToLlm } from "@earendil-works/pi-coding-agent";
+import { completeSimple, type Context, type Message } from "@earendil-works/pi-ai/compat";
+import { writeFileSync } from "node:fs";
 import { buildRenameInstruction } from "./prompts.js";
-import { clearPill, notify, setPill, type UICtx } from "./status.js";
+import { loadSettings, type ContextPluginSettings } from "./settings.js";
+import { setPill, clearPill, notify, type UICtx } from "./status.js";
+import { wireApi, modelKey, requestHeaders, extractCachedTokens, type ResolvedAuth } from "./provider-call.js";
 
-const RENAME_CUSTOM_TYPE = "auto-rename";
-const RENAME_TOOL = "set_session_name";
-/**
- * CustomEntry type used to persist the per-session paused flag. A CustomEntry
- * does NOT participate in LLM context (unlike custom_message), so it is an
- * invisible per-session state marker. The latest entry of this type wins.
- */
 const PAUSED_CUSTOM_TYPE = "auto-rename-paused";
+/** Output cap for the rename request: room for the model's reasoning plus a short name. */
+const RENAME_MAX_TOKENS = 4096;
 
-interface RenameState {
-  /** Total non-rename boundaries seen this session. */
-  boundaries: number;
-  /** True between injection and mask. */
-  pendingRename: boolean;
-  /** True after a successful one-shot rename (for refreshTurns=0). */
-  hasRenamed: boolean;
-  /**
-   * Messages held while a rename is in flight (sent during the forced round).
-   * Consumed in the `input` handler (not queued) and re-sent via
-   * `pi.sendUserMessage` once the rename settles, so they wait for the rename
-   * instead of being absorbed into it.
-   */
-  held: Array<{ text: string; images?: unknown[] }>;
-  /**
-   * Whether auto-rename is paused for this session. Persisted via a
-   * CustomEntry so it survives reloads and session switches. Pausing blocks
-   * NEW rename rounds; an in-flight rename (pendingRename) still completes.
-   */
-  paused: boolean;
+interface AutoRenameState {
+	/** Real model turns seen since the last session_start. */
+	boundaries: number;
+	paused: boolean;
+	/** A real model request happened since the last settle (so this turn counts). */
+	requested: boolean;
+	/** The last captured request (payload + headers) and the model it was captured for. */
+	captured?: { payload: Record<string, any>; headers: Record<string, unknown>; modelKey: string };
+	/** Leaf entry id at request time (before this turn's reply); rebuilds the cached prefix. */
+	leafId?: string | null;
+	/** Live (non-copied) reference to the last captured payload, to detect post-capture mutation. */
+	liveRef?: Record<string, any>;
+	/** Fingerprint of the live payload at capture time. */
+	liveFp?: string;
+	/** The in-flight out-of-band rename, if any. */
+	inFlight?: { controller: AbortController };
 }
 
-/**
- * Read the latest persisted pause flag from the session file. The most recent
- * CustomEntry of PAUSED_CUSTOM_TYPE wins. Returns false (not paused) when there
- * is none, so a fresh session starts unpaused.
- */
+/** Read the latest persisted pause flag from the session file (most recent entry wins). */
 function readPausedFlag(sm: any): boolean {
-  const entries = sm?.getEntries?.();
-  if (!Array.isArray(entries)) return false;
-  for (let i = entries.length - 1; i >= 0; i--) {
-    const e = entries[i];
-    if (e?.type === "custom" && e.customType === PAUSED_CUSTOM_TYPE) {
-      return e.data?.paused === true;
-    }
-  }
-  return false;
+	const entries = sm?.getEntries?.();
+	if (!Array.isArray(entries)) return false;
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const e = entries[i];
+		if (e?.type === "custom" && e.customType === PAUSED_CUSTOM_TYPE) return e.data?.paused === true;
+	}
+	return false;
+}
+
+/** Independent copy of the captured request body (pi may still mutate it after the event). */
+function copyPayload(p: unknown): Record<string, any> {
+	try {
+		return JSON.parse(JSON.stringify(p ?? {}));
+	} catch {
+		return (p ?? {}) as Record<string, any>;
+	}
+}
+
+/** Strip surrounding quotes/whitespace from a candidate name. */
+function stripQuotes(s: string): string {
+	return s.replace(/^["'\u201c\u201d]+|["'\u201c\u201d]+$/g, "").trim();
 }
 
 /**
- * Find the forced trio in the session file: the most recent auto-rename
- * injection, the first assistant message after it (harvesting the name),
- * and the first tool result after that.
- *
- * Earlier rename cycles' entries stay in the raw file (context_edit omits
- * them from context without deleting), so the injection must be located
- * by walking backwards, not forwards.
+ * Compact structural fingerprint of a request payload, to localize where a replayed prefix
+ * diverges from what the server actually processed (roles + per-message char lengths).
  */
-async function findForcedTrio(sessionFile: string): Promise<{
-  injectedId: string | null;
-  assistantId: string | null;
-  toolResultId: string | null;
-  harvestedName: string | null;
-}> {
-  let text: string;
-  try {
-    text = await fs.readFile(sessionFile, "utf8");
-  } catch {
-    return { injectedId: null, assistantId: null, toolResultId: null, harvestedName: null };
-  }
+/**
+ * Per-message role/length diff between the live wire messages and the rename's
+ * wire messages, to pinpoint exactly where the prefix diverges (debug).
+ * Returns e.g. `[0]system/system:19562/19562 [1]user/user:47/50≠`.
+ */
+function wireMessageDiff(live: unknown, ren: unknown): string {
+	const L = (Array.isArray(live) ? live : []) as Array<Record<string, any>>;
+	const R = (Array.isArray(ren) ? ren : []) as Array<Record<string, any>>;
+	const lens = (m?: Record<string, any>): number => {
+		if (!m) return -1;
+		if (typeof m.content === "string") return m.content.length;
+		if (m.content == null) return 0;
+		return JSON.stringify(m.content).length;
+	};
+	const n = Math.max(L.length, R.length);
+	const parts: string[] = [];
+	for (let i = 0; i < n; i++) {
+		const lr = L[i]?.role ?? "-";
+		const rr = R[i]?.role ?? "-";
+		const ll = lens(L[i]);
+		const rl = lens(R[i]);
+		parts.push(`[${i}]${lr}/${rr}:${ll}/${rl}${ll === rl && lr === rr ? "" : "≠"}`);
+	}
+	return parts.join(" ");
+}
 
-  const lines = text.split("\n").filter((l) => l.trim());
-  const parsed: any[] = [];
-  for (const line of lines) {
-    try {
-      parsed.push(JSON.parse(line));
-    } catch {
-      continue;
-    }
-  }
-
-  let injectedIdx = -1;
-  for (let i = parsed.length - 1; i >= 0; i--) {
-    if (parsed[i].type === "custom_message" && parsed[i].customType === RENAME_CUSTOM_TYPE) {
-      injectedIdx = i;
-      break;
-    }
-  }
-  if (injectedIdx < 0) {
-    return { injectedId: null, assistantId: null, toolResultId: null, harvestedName: null };
-  }
-
-  let assistantId: string | null = null;
-  let toolResultId: string | null = null;
-  let harvestedName: string | null = null;
-
-  for (let i = injectedIdx + 1; i < parsed.length; i++) {
-    const e = parsed[i];
-    if (!assistantId) {
-      if (e.type === "message" && e.message?.role === "assistant") {
-        assistantId = e.id ?? null;
-        // Check for the tool call
-        const content = e.message?.content;
-        if (Array.isArray(content)) {
-          const toolCall = content.find(
-            (p: any) => p.type === "toolCall" && p.name === RENAME_TOOL,
-          );
-          if (toolCall?.arguments?.name) {
-            harvestedName = String(toolCall.arguments.name);
-          }
-        }
-      }
-    } else if (
-      !toolResultId &&
-      e.type === "message" &&
-      e.message?.role === "toolResult" &&
-      e.message?.toolName === RENAME_TOOL
-    ) {
-      toolResultId = e.id ?? null;
-    }
-  }
-
-  return {
-    injectedId: parsed[injectedIdx].id ?? null,
-    assistantId,
-    toolResultId,
-    harvestedName,
-  };
+function fingerprintPayload(p: Record<string, any>): string {
+	const msgs = Array.isArray(p.messages) ? p.messages : [];
+	const roles = msgs.map((m: any) => m?.role ?? "?").join(",");
+	const lens = msgs
+		.map((m: any) => {
+			const c = m?.content;
+			return typeof c === "string" ? c.length : JSON.stringify(c ?? "").length;
+		})
+		.join(",");
+	const sys = typeof p.system === "string" ? p.system.length : 0;
+	const tools = Array.isArray(p.tools) ? p.tools.length : 0;
+	return `msgs=${msgs.length} sys=${sys} tools=${tools} roles=[${roles}] lens=[${lens}]`;
 }
 
 /**
- * Physically remove the forced rename block from the session file, if it is a
- * safe contiguous tail. Returns true on success (block removed and the file
- * rewritten), false if it can't be done safely (caller falls back to
- * context_edit masking).
- *
- * The block is everything from the auto-rename injection to the current
- * leaf: the injected custom_message, the forced assistant message, the
- * session_info name entry(ies), the tool result, and any trailing
- * context_edit entries. At the follow-up settle it is a contiguous tail of
- * the session tree (no user message has been appended since the injection).
- * We verify that before truncating.
- *
- * The session name is preserved by appending a fresh session_info entry after
- * the truncation, so the title survives a reload.
+ * Extract the session name from the model's reply. The instruction asks for a strict JSON
+ * object `{"name": "..."}`; parse that first (tolerating an optional code fence or stray
+ * prose around it). Fall back to a bare one-line name so a clean non-JSON answer still
+ * works, and reject anything longer/multi-line (filler or rambling).
  */
-function tryPhysicalRemoval(
-  sm: any,
-  trio: { injectedId: string | null; harvestedName: string | null },
-): boolean {
-  try {
-    const fileEntries = sm?.fileEntries;
-    if (!Array.isArray(fileEntries)) return false;
+function parseName(raw: string): string | undefined {
+	const text = raw.trim();
+	if (!text) return undefined;
 
-    const injectedIndex = fileEntries.findIndex((e) => e.id === trio.injectedId);
-    if (injectedIndex < 0) return false;
+	const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/);
+	const candidate = (fenced ? fenced[1] : text).trim();
+	const start = candidate.indexOf("{");
+	const end = candidate.lastIndexOf("}");
+	if (start >= 0 && end > start) {
+		// Looks like JSON: require a valid {"name": "..."} object, else reject (don't guess).
+		try {
+			const obj = JSON.parse(candidate.slice(start, end + 1));
+			if (typeof obj?.name === "string") {
+				const name = stripQuotes(obj.name);
+				if (name && !name.includes("\n") && name.length <= 80) return name;
+			}
+		} catch {
+			/* invalid JSON -> reject */
+		}
+		return undefined;
+	}
 
-    // Safety: the block must be a contiguous tail containing no user message.
-    // A user message in the range means a new turn started after the injection
-    // (queued input), so the block is no longer a clean tail.
-    for (let i = injectedIndex; i < fileEntries.length; i++) {
-      const e = fileEntries[i];
-      if (e.type === "message" && e.message?.role === "user") return false;
-    }
+	// No braces: accept only a clean bare one-line name.
+	const bare = stripQuotes(text);
+	if (!bare || bare.includes("\n") || bare.length > 80) return undefined;
+	return bare;
+}
 
-    // Truncate the block out of the in-memory entries.
-    fileEntries.splice(injectedIndex);
-    // Rebuild the index; leafId becomes the entry just before the block.
-    sm._buildIndex();
+/**
+ * A prefill / think / respond breakdown of a rename request, as a string to append
+ * to the completion notification. prefill = input tokens (split into cache-hit and
+ * cold); think = reasoning tokens; respond = the answer tokens. All read from the
+ * response `usage`.
+ */
+function formatBreakdown(d: {
+	wallMs: number;
+	usage: Record<string, any>;
+	finishReason?: string;
+	name?: string;
+	rawText?: string;
+}): string {
+	const u = d.usage;
+	const cached = extractCachedTokens(u);
+	const cold = u.input ?? 0;
+	const prefill = cold + cached + (u.cacheWrite ?? 0);
+	const think = u.reasoning ?? 0;
+	const respond = Math.max(0, (u.output ?? 0) - think);
+	const parts = [
+		`prefill ${prefill} tok (${cached} cached, ${cold} cold)`,
+		`think ${think} tok`,
+		`respond ${respond} tok -> ${d.name ? JSON.stringify(d.name) : "(no name)"}`,
+	];
+	if (d.finishReason) parts.push(`[${d.finishReason}]`);
+	parts.push(`${d.wallMs} ms`);
+	// On a parse failure, show what the model actually returned so we can see why it didn't parse.
+	if (!d.name && d.rawText) parts.push(`reply: ${JSON.stringify(d.rawText.slice(0, 160))}`);
+	return parts.join(" · ");
+}
 
-    // Preserve the session name with a fresh session_info entry (becomes the
-    // new leaf). getSessionName() reads the latest session_info entry, so the
-    // title survives a reload.
-    if (trio.harvestedName) sm.appendSessionInfo(trio.harvestedName);
+function updatePill(ctx: UICtx, state: AutoRenameState): void {
+	if (state.paused) setPill(ctx, "auto-rename", "off", "auto-rename: off");
+	else if (state.inFlight) setPill(ctx, "auto-rename", "busy", "auto-rename: renaming…");
+	else clearPill(ctx, "auto-rename");
+}
 
-    // Rewrite the file to match the truncated in-memory state.
-    sm._rewriteFile();
-    return true;
-  } catch {
-    // Leave state untouched; caller falls back to masking.
-    return false;
-  }
+/**
+ * Send the rename request through Pi's model registry (request-time auth, Pi's own message
+ * converter), with the captured system / tools / thinking overlaid and one naming instruction
+ * appended. Falls back to the pi-ai entrypoint on older Pi builds without `streamSimple`.
+ */
+async function sendRenameRequest(
+	ctx: ExtensionContext,
+	model: any,
+	context: Context,
+	headers: Record<string, string>,
+	onPayload: (built: unknown) => Record<string, any>,
+	signal: AbortSignal,
+): Promise<{ stopReason: string; errorMessage?: string; content?: Array<{ type?: string; text?: string }>; usage?: Record<string, any> }> {
+	const registry = ctx.modelRegistry as unknown as { streamSimple?: (m: any, c: any, o: any) => { result(): Promise<any> } };
+	if (typeof registry.streamSimple === "function") {
+		// Pi >= 0.86: the registry streams with request-time auth exactly like a real turn.
+		return await registry.streamSimple(model, context, { maxTokens: RENAME_MAX_TOKENS, headers, signal, onPayload }).result();
+	}
+	// Pi 0.85: the registry facade cannot stream. Resolve auth through it and call the same
+	// pi-ai entrypoint Pi 0.85 uses for its own compaction.
+	const { auth, error } = await resolveAuth(ctx);
+	if (error) throw new Error(`auth: ${error}`);
+	const routed = auth?.baseUrl ? { ...model, baseUrl: auth.baseUrl } : model;
+	return await completeSimple(routed, context, {
+		maxTokens: RENAME_MAX_TOKENS,
+		headers: { ...headers, ...(auth?.headers ?? {}) },
+		apiKey: auth?.apiKey,
+		signal,
+		onPayload,
+	});
+}
+
+/** Request-time auth, the same way Pi resolves it for a real turn (older-Pi fallback only). */
+async function resolveAuth(ctx: ExtensionContext): Promise<{ auth?: ResolvedAuth; error?: string }> {
+	const registry = ctx.modelRegistry as { getApiKeyAndHeaders?: (m: any) => Promise<any> } | undefined;
+	if (!ctx.model || typeof registry?.getApiKeyAndHeaders !== "function") return {};
+	try {
+		const r = await registry.getApiKeyAndHeaders(ctx.model);
+		if (!r?.ok) return { error: r?.error ?? "auth resolution failed" };
+		return { auth: { apiKey: r.apiKey, headers: r.headers, baseUrl: r.baseUrl } };
+	} catch (err) {
+		return { error: (err as Error).message };
+	}
+}
+
+/** The assistant text from an `AssistantMessage` (its `content` blocks, not a `.text` field). */
+function textFromMessage(msg: { content?: Array<{ type?: string; text?: string }> }): string {
+	const parts: string[] = [];
+	for (const block of msg?.content ?? []) {
+		if (block?.type === "text" && typeof block.text === "string") parts.push(block.text);
+	}
+	return parts.join("");
+}
+
+/** Fire the out-of-band rename: rebuild the conversation from the session and ask for a name. */
+async function fireRename(pi: ExtensionAPI, ctx: ExtensionContext, state: AutoRenameState, settings: ContextPluginSettings): Promise<void> {
+	const captured = state.captured;
+	const model = ctx.model;
+	const api = wireApi(model);
+	const key = modelKey(model);
+	if (!model || !api || !key || !captured?.payload || captured.modelKey !== key) return;
+
+	const controller = new AbortController();
+	state.inFlight = { controller };
+	updatePill(ctx, state);
+
+	try {
+		const instruction = buildRenameInstruction(pi.getSessionName());
+		// Rebuild the conversation from the session, up to the leaf captured at request time
+		// (before this turn's reply), so the prefix matches the cached one. Pi builds the
+		// messages natively; we only overlay the captured system / tools / thinking and append
+		// the naming instruction.
+		const entries = ctx.sessionManager.getEntries();
+		const session = buildSessionContext(entries, state.leafId ?? null);
+		const appended: Message = api === "openai-completions"
+			? { role: "user", content: instruction, timestamp: 0 }
+			: { role: "user", content: [{ type: "text", text: instruction }], timestamp: 0 };
+		const messages = [...convertToLlm(session.messages), appended];
+		const context: Context = { systemPrompt: "", messages, tools: [] };
+
+		const capturedPayload = captured.payload;
+		const debug = settings.autorename?.debug;
+		let wireDiff = "";
+		const onPayload = (built: unknown): Record<string, any> => {
+			const b = built as Record<string, any>;
+			// Send the live request's body verbatim (system, tools, thinking fields, max_tokens,
+			// stream, ...) with only the messages swapped to the rebuilt prefix + the naming
+			// instruction. Matching every other field is what lets the server's prefix cache hit
+			// on the shared history. Overriding tool_choice / thinking_budget / max_tokens here
+			// is what previously broke the hit: the rename then matched its own previous requests
+			// (a separate cache chain), not the live turn's full-prefix entry.
+			const body: Record<string, any> = { ...capturedPayload, messages: b.messages };
+			if (debug) {
+				wireDiff = wireMessageDiff(capturedPayload.messages, body.messages);
+				try {
+					writeFileSync("/tmp/rename-wire.json", JSON.stringify({ live: capturedPayload, ren: body }, null, 2));
+				} catch {
+					/* best-effort debug dump */
+				}
+			}
+			return body;
+		};
+
+		// Routing/attribution headers only; the credential is resolved at request time by Pi.
+		const headers = requestHeaders(api, captured.headers, undefined, {
+			...(model.headers ?? {}),
+			"x-session-id": ctx.sessionManager.getSessionId(),
+		});
+		delete headers["content-type"];
+
+		const t0 = Date.now();
+		const result = await sendRenameRequest(ctx, model, context, headers, onPayload, controller.signal);
+		if (result.stopReason === "error" || result.stopReason === "aborted") {
+			throw new Error(result.errorMessage ?? `stop reason ${result.stopReason}`);
+		}
+		const rawText = textFromMessage(result);
+		const name = parseName(rawText);
+		const usage = result.usage ?? {};
+		let fpNote = "";
+		if (debug) {
+			const capMsgs = Array.isArray(capturedPayload.messages) ? capturedPayload.messages.length : 0;
+			const liveNow = state.liveRef ? fingerprintPayload(state.liveRef) : "(no live ref)";
+			const liveCap = state.liveFp ?? "?";
+			const mutated = liveCap !== liveNow ? "  [LIVE MUTATED after capture]" : "";
+			fpNote = ` · sent ${messages.length} msgs (cap ${capMsgs}) · live ${liveNow}${mutated} · wire ${wireDiff}`;
+		}
+		const breakdown = debug
+			? `${formatBreakdown({ wallMs: Date.now() - t0, usage, finishReason: result.stopReason, name, rawText })}${fpNote}`
+			: undefined;
+		if (!name) {
+			if (breakdown) notify(ctx, `auto-rename: ${breakdown}`);
+			return;
+		}
+		pi.setSessionName(name);
+		const cached = extractCachedTokens(usage);
+		const msg = `Auto-rename: session renamed${cached > 0 ? ` (prefix cache ${cached} tok)` : ""}.`;
+		notify(ctx, breakdown ? `${msg} ${breakdown}` : msg);
+	} catch {
+		// Out-of-band: a failed or aborted rename is silent (nothing was sent to the session).
+	} finally {
+		if (state.inFlight?.controller === controller) state.inFlight = undefined;
+		updatePill(ctx, state);
+	}
 }
 
 export function registerAutoRename(pi: ExtensionAPI): void {
-  const state: RenameState = {
-    boundaries: 0,
-    pendingRename: false,
-    hasRenamed: false,
-    held: [],
-    // Restored from the persisted flag in session_start (below).
-    paused: false,
-  };
+	// Single process = one active session, so a single state object is fine; the counters
+	// reset on every session_start and the pause flag is restored from the session file.
+	const state: AutoRenameState = { boundaries: 0, paused: false, requested: false };
 
-  // Restore the persisted pause flag for this session (survives reload/switch).
-  // ctx.sessionManager is available here; pi (the factory arg) is not.
-  pi.on("session_start", (_event, ctx) => {
-    // Per-session counters reset on every session; the pause flag is restored
-    // from the persisted CustomEntry. pendingRename is left as-is so an
-    // in-flight rename still completes (agent_settled resets it if the run was
-    // aborted before the follow-up settle ran).
-    state.boundaries = 0;
-    state.hasRenamed = false;
-    state.held = [];
-    state.paused = readPausedFlag(ctx.sessionManager);
-    syncStatus(ctx);
-  });
+	pi.on("session_start", (_event, ctx) => {
+		state.boundaries = 0;
+		state.requested = false;
+		state.captured = undefined;
+		state.leafId = null;
+		state.paused = readPausedFlag(ctx.sessionManager);
+		if (state.inFlight) {
+			state.inFlight.controller.abort();
+			state.inFlight = undefined;
+		}
+		updatePill(ctx, state);
+	});
 
-  // Reflect the pause state in the footer/status bar. Shown only while paused
-  // (cleared when active) so it doesn't clutter the bar during normal use.
-  const syncStatus = (ctx: UICtx) => {
-    if (state.paused) setPill(ctx, "auto-rename", "off", "auto-rename: off");
-    else if (state.held.length > 0)
-      setPill(ctx, "auto-rename", "busy", `auto-rename: renaming… ${state.held.length} held`);
-    else clearPill(ctx, "auto-rename");
-  };
+	// Capture the last real request (payload + headers) and the leaf it was built from: the
+	// payload supplies the system / tools / thinking to overlay; the leaf rebuilds the prefix.
+	pi.on("before_provider_request", (event, ctx) => {
+		state.requested = true;
+		state.captured = { payload: copyPayload(event.payload), headers: {}, modelKey: modelKey(ctx.model) ?? "" };
+		state.leafId = ctx.sessionManager.getLeafId();
+		state.liveRef = event.payload as Record<string, any>;
+		state.liveFp = fingerprintPayload(event.payload as Record<string, any>);
+	});
+	pi.on("before_provider_headers", (event, ctx) => {
+		if (state.captured) state.captured.headers = { ...(event.headers ?? {}) };
+	});
 
-  // Toggle (or set) the per-session pause flag. Persists via appendEntry so it
-  // survives reloads and session switches. Returns the new state.
-  const setPaused = (next: boolean): boolean => {
-    state.paused = next;
-    pi.appendEntry(PAUSED_CUSTOM_TYPE, { paused: next });
-    return next;
-  };
+	// Fire the out-of-band rename on the turn boundary, when a trigger fires.
+	pi.on("agent_settled", (event, ctx) => {
+		if (event.aborted || !state.requested) return;
+		state.boundaries += 1;
+		state.requested = false;
+		if (state.paused || state.inFlight) return;
+		const settings = loadSettings();
+		const ar = settings.autorename;
+		const onFirstTurn = state.boundaries === 1 && ar.runAfterFirstTurn;
+		const periodic = ar.refreshTurns >= 1 && state.boundaries % ar.refreshTurns === 0;
+		if (!onFirstTurn && !periodic) return;
+		void fireRename(pi, ctx, state, settings);
+	});
 
-  // Per-session auto-rename toggle. No arg = toggle; on/off/status = explicit.
-  pi.registerCommand("auto-rename", {
-    description:
-      "Toggle auto-rename for this session (on/off/status). Pausing blocks new " +
-      "renames; an in-flight rename still completes.",
-    handler: async (args, ctx) => {
-      const arg = (args ?? "").trim().toLowerCase();
-      let next: boolean;
-      if (arg === "on") next = false;
-      else if (arg === "off") next = true;
-      else if (arg === "status" || arg === "state") {
-        ctx.ui.notify(
-          state.paused ? "Auto-rename: paused." : "Auto-rename: active.",
-          "info",
-        );
-        return;
-      } else {
-        next = !state.paused;
-      }
-      setPaused(next);
-      syncStatus(ctx);
-      ctx.ui.notify(
-        next ? "Auto-rename paused." : "Auto-rename resumed.",
-        "info",
-      );
-    },
-  });
+	// A new user message (a real turn, not a command) aborts an in-flight rename.
+	pi.on("input", (event, ctx) => {
+		const text = event.text.trim();
+		if (!state.inFlight || !text || text.startsWith("/")) return;
+		state.inFlight.controller.abort();
+		state.inFlight = undefined;
+		updatePill(ctx, state);
+	});
 
-  // Zero-line component: an empty Text renders no rows, which makes the
-  // self-shell tool row collapse entirely (see ToolExecutionComponent).
-  const emptyLine = () => new Text("", 0, 0);
-
-  // Register the tool (stable — registered once at load).
-  pi.registerTool({
-    name: RENAME_TOOL,
-    label: "Set Session Name",
-    description:
-      "Set or update the session name. Call this when the session topic has become clear or has shifted. " +
-      "Keep it 5-10 words, concise, no quotes.",
-    parameters: Type.Object({
-      name: Type.String({
-        description: "The session name (5-10 words).",
-        maxLength: 80,
-      }),
-    }),
-    // Self shell + empty slot renderers: the call, result, and any
-    // streaming state all render zero lines in the TUI.
-    renderShell: "self",
-    renderCall: () => emptyLine(),
-    renderResult: () => emptyLine(),
-    async execute(_toolCallId, params) {
-      const name = (params as { name: string }).name;
-      pi.setSessionName(name);
-      return {
-        content: [{ type: "text", text: `Session name set to: "${name}"` }],
-        // Required by AgentToolResult; unused here (the renderer ignores it).
-        details: undefined,
-        // Stop the loop after this tool result so the model never emits a
-        // follow-up assistant message for the forced rename round.
-        terminate: true,
-      };
-    },
-  });
-
-  // While a rename is pending, strip text/thinking from the assistant
-  // message that carries the set_session_name call. The replacement is
-  // applied before the TUI sees message_end and mutates the same message
-  // object the TUI renders, so the bubble shows nothing.
-  pi.on("message_end", async (event) => {
-    const msg = event.message;
-    if (!state.pendingRename || msg.role !== "assistant") return;
-    const content = msg.content;
-    // Keep only the set_session_name call(s). The model was told to call
-    // exactly one; anything else (text, thinking, a stray tool call) is
-    // dropped so the forced round leaves nothing visible. Dropping a stray
-    // tool call also stops it from executing. If there is no rename call at
-    // all, the whole message is hidden (empty bubble, zero lines).
-    const renameCalls = content.filter(
-      (c: any) => c.type === "toolCall" && c.name === RENAME_TOOL,
-    );
-    if (renameCalls.length > 0 && content.length === renameCalls.length) return;
-    return { message: { ...msg, content: renameCalls } };
-  });
-
-  // Hold messages sent while a rename is in flight. Returning "handled"
-  // consumes the message (Pi does not queue it), so it waits for the rename
-  // instead of being absorbed into the forced round. Re-sent from
-  // agent_settled below.
-  pi.on("input", (event, ctx) => {
-    if (!state.pendingRename) return;
-    if (event.source === "extension") return; // our own re-injection
-    if (event.text.startsWith("/")) return; // commands run separately
-    state.held.push({ text: event.text, images: event.images });
-    syncStatus(ctx);
-    ctx.ui.notify("Auto-rename: your message will be sent after the rename.", "info");
-    return { action: "handled" };
-  });
-
-  // Shared cleanup for the forced rename round, used by both the normal
-  // follow-up settle and the abort path (agent_settled). Finds the forced trio
-  // and either physically removes the block (preferred) or returns the
-  // context_edit masks to apply. Applies the harvested name and sets
-  // hasRenamed as a side effect. Returns null when there is no trio to clean
-  // up (nothing to do), otherwise the mask entries (empty when physical
-  // removal succeeded).
-  const cleanupForcedRound = async (
-    sm: any,
-  ): Promise<Array<{ type: "context_edit"; targetId: string; replacement: null }> | null> => {
-    const sessionFile = sm?.getSessionFile?.();
-    if (!sessionFile) return null;
-    const trio = await findForcedTrio(sessionFile);
-    if (!trio.injectedId) return null;
-
-    const settings = loadSettings();
-    if (settings.autorename.removeEntries && tryPhysicalRemoval(sm, trio)) {
-      if (trio.harvestedName) state.hasRenamed = true;
-      return [];
-    }
-
-    // Fallback: apply the harvested name and mask the artifacts.
-    if (trio.harvestedName) {
-      pi.setSessionName(trio.harvestedName);
-      state.hasRenamed = true;
-    }
-    const edits: Array<{ type: "context_edit"; targetId: string; replacement: null }> = [];
-    if (trio.injectedId) edits.push({ type: "context_edit", targetId: trio.injectedId, replacement: null });
-    if (trio.assistantId) edits.push({ type: "context_edit", targetId: trio.assistantId, replacement: null });
-    if (trio.toolResultId) edits.push({ type: "context_edit", targetId: trio.toolResultId, replacement: null });
-    return edits;
-  };
-
-  // Apply a set of context_edit masks. In the follow-up settle these go through
-  // the boundary result; on the abort path they are appended directly via the
-  // session manager (each call is guarded, since a target may be missing or
-  // off-branch when the rename round was aborted mid-flight).
-  const applyMasks = (sm: any, edits: Array<{ targetId: string; replacement: null }>) => {
-    for (const e of edits) {
-      try {
-        sm.appendContextEdit(e.targetId, e.replacement);
-      } catch {
-        // Target gone or off-branch (aborted mid-flight); leave it masked-less
-        // rather than failing the whole cleanup.
-      }
-    }
-  };
-
-  pi.on("agent_before_settle", async (event, ctx) => {
-    const settings = loadSettings();
-    const refreshTurns = settings.autorename.refreshTurns;
-
-    // --- Follow-up settle: harvest + remove (or mask) ---
-    if (state.pendingRename) {
-      state.pendingRename = false;
-      const sm = ctx.sessionManager as any;
-      const edits = await cleanupForcedRound(sm);
-      // Notify only when a new name was actually applied this round
-      // (the settle boundary that ran the rename round).
-      if (state.hasRenamed) notify(ctx, "Auto-rename: session renamed.");
-      if (edits === null) return { entries: event.entries };
-      if (edits.length === 0) return { entries: event.entries }; // physical removal
-      return { entries: [...event.entries, ...edits] };
-    }
-
-    // --- Decide whether to force a rename ---
-    // Rename follow-up settles do not count as boundaries.
-    state.boundaries++;
-
-    // Paused: block new rename rounds. (An in-flight rename is handled above,
-    // before this point, so it still completes.)
-    if (state.paused) return;
-
-    // Two independent triggers:
-    // - After the first settled turn (once), if enabled.
-    // - Every `refreshTurns` settled turns (0 = no periodic re-rename).
-    const onFirstTurn =
-      state.boundaries === 1 &&
-      settings.autorename.runAfterFirstTurn &&
-      !state.hasRenamed;
-    const periodic = refreshTurns >= 1 && state.boundaries % refreshTurns === 0;
-    if (!onFirstTurn && !periodic) return;
-
-    // Build the injection message
-    const content = buildRenameInstruction(
-      pi.getSessionName(),
-      settings.autorename.instructionPrefix,
-    );
-
-    state.pendingRename = true;
-
-    return {
-      entries: [
-        ...event.entries,
-        {
-          type: "custom_message" as const,
-          customType: RENAME_CUSTOM_TYPE,
-          content,
-          display: false,
-        },
-      ],
-      continue: true,
-    };
-  });
-
-  // Re-send messages held during the rename round. agent_settled fires in the
-  // run's finally block (after it fully settles), so the agent is idle and
-  // this starts a fresh run rather than re-entering the settle boundary. Also
-  // resets pendingRename if the run was aborted before the follow-up settle
-  // ran (which would otherwise leave it stuck true and hold messages forever).
-  pi.on("agent_settled", async (_event, ctx) => {
-    // If a rename was still pending here, the run was aborted before the
-    // follow-up settle ran (which would have done the cleanup). Clean up the
-    // forced round NOW — this handler is awaited before the deferred
-    // re-injected messages run — so the LLM that processes the user's message
-    // never sees the rename context.
-    if (state.pendingRename) {
-      state.pendingRename = false;
-      const sm = ctx.sessionManager as any;
-      const edits = await cleanupForcedRound(sm);
-      if (edits && edits.length > 0) applyMasks(sm, edits);
-    }
-    if (state.held.length > 0) {
-      const held = state.held;
-      state.held = [];
-      for (const h of held) {
-        const content =
-          h.images && h.images.length > 0
-            ? [{ type: "text" as const, text: h.text }, ...(h.images as any[])]
-            : h.text;
-        pi.sendUserMessage(content);
-      }
-    }
-    syncStatus(ctx);
-  });
+	pi.registerCommand("auto-rename", {
+		description: "Toggle session auto-rename (pause / resume)",
+		handler: async (_args, ctx) => {
+			const settings = loadSettings();
+			state.paused = !state.paused;
+			pi.appendEntry(PAUSED_CUSTOM_TYPE, { paused: state.paused });
+			if (state.paused && state.inFlight) {
+				state.inFlight.controller.abort();
+				state.inFlight = undefined;
+			}
+			updatePill(ctx, state);
+			notify(
+				ctx,
+				state.paused
+					? "Auto-rename paused. Use /auto-rename to resume."
+					: `Auto-rename resumed. Runs after the first turn and every ${settings.autorename?.refreshTurns ?? 5} turns.`,
+			);
+		},
+	});
 }

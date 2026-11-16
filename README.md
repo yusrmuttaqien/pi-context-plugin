@@ -24,7 +24,7 @@ Configuration lives in `~/.pi/agent/pi-context-plugin-config.json` (override wit
 
 Three features:
 
-1. **Auto-rename** — after the first settled turn (and optionally on a schedule), generates a session title in `context: latest action` format and sets it via `pi.setSessionName`. The rename rides a forced model round that reuses the live context as a prefix-cache hit, so it's cheap on a local server. Toggle per session with `/auto-rename`.
+1. **Auto-rename** — after the first settled turn (and optionally on a schedule), generates a session title in `context: latest action` format and sets it via `pi.setSessionName`. The rename is an out-of-band model call that reuses the live context as a prefix-cache hit, so it's cheap on a local server. Toggle per session with `/auto-rename`.
 2. **Rules nudge** — re-injects your standing rules at the start of the first user turn and every Nth turn, so long conversations don't drift from rules stated in the leading system prompt. Active by default; toggle per session with `/nudge`.
 3. **Session launcher** — `/open-session` starts a new session (here or in a directory you type), opens an existing session, or deletes the current session and starts fresh. `/close-session` closes pi, deleting the current session first if it has a conversation.
 
@@ -40,19 +40,20 @@ Pi's session handling leaves a few gaps this plugin fills:
 
 ### Auto-rename
 
-At a configured boundary — after the first settled turn (if `autorename.runAfterFirstTurn` is on) and/or every `autorename.refreshTurns` settled turns — the plugin injects a hidden `custom_message` instructing the model to call `set_session_name`, and forces one extra model round with `continue: true`.
+At a configured boundary — after the first settled turn (if `autorename.runAfterFirstTurn` is on) and/or every `autorename.refreshTurns` settled turns — the plugin fires an **out-of-band** rename: a separate, fire-and-forget model call that never touches the live session, so there is nothing to hide or clean up.
 
-Keeping that forced round out of the TUI and future model context:
+How the request is built:
 
-- `set_session_name` returns `terminate: true`, so the agent loop stops after the tool result and the model never emits a follow-up assistant message for the rename turn.
-- The tool uses a self shell with empty call/result renderers, so its row renders zero lines (live, streaming, and on resume).
-- A `message_end` handler strips text/thinking from the forced assistant message while the rename is pending, so its bubble collapses to zero lines.
-- At the follow-up settle, the plugin harvests the name from the tool call, calls `pi.setSessionName()`, and removes the injected entries — physically (truncate the contiguous tail, preferred) or via `context_edit` masking when the block isn't a clean tail.
-- User messages sent while a rename is in flight are held and re-sent once it settles, so they wait for the rename instead of being absorbed into it.
+- On each real turn, the plugin captures the **entire live request body** (system, tools, thinking fields, `max_tokens`, `stream`, …) and the leaf entry id at request time — i.e. before this turn's reply.
+- At the boundary, it sends that captured body **verbatim**, swapping only the messages for the rebuilt conversation (Pi's own converter, `buildSessionContext` + `convertToLlm`, up to that captured leaf) plus a single naming instruction. Because every other field matches the live request, the server's prefix-cache key is the same, so the shared history is a full cache hit and only the appended instruction is new input.
+- The request goes through Pi's model registry (`registry.streamSimple`, with a `completeSimple` fallback on older Pi builds) using request-time auth — the same path a real turn uses.
+- The model is told to reply with only `{"name": "…"}`; the name is parsed (tolerating a code fence or stray prose) and set via `pi.setSessionName()`.
 
-The rename reuses the model's **live context**: the whole conversation is sent as-is and only the trailing instruction is new input, so it's a prefix-cache hit (fully realized on a local OpenAI-compatible server with a persistent KV cache; a cache-read discount on cloud providers). The name uses the `context: latest action` format; when a name already exists, the model refines it rather than inventing one.
+The rebuild reuses the model's **live context**: the whole conversation is the prefix and only the trailing instruction is new input, so it's a prefix-cache hit (fully realized on a local OpenAI-compatible server with a persistent KV cache; a cache-read discount on cloud providers). The name uses the `context: latest action` format; when a name already exists, the model refines it rather than inventing one.
 
-- **`/auto-rename`** toggles the feature per session (`on` / `off` / `status`; no argument flips). State is stored as a per-session custom entry, so it survives restarts and `pi --resume`, is never sent to the LLM, and is readable after compaction. While paused, the footer shows `auto-rename: off`; while a rename is in flight it shows `auto-rename: renaming… N held`.
+An in-flight rename is aborted by a new user message, a restart, or a model change.
+
+- **`/auto-rename`** toggles the feature per session (it flips pause/resume; no arguments). State is stored as a per-session custom entry, so it survives restarts and `pi --resume`, is never sent to the LLM, and is readable after compaction. While paused, the footer shows `auto-rename: off`; while a rename is in flight it shows `auto-rename: renaming…`.
 
 Best-effort: failures are silent.
 
@@ -60,7 +61,7 @@ Best-effort: failures are silent.
 
 Standing rules stated in the leading system prompt fall out of the model's attention as tool output accumulates. This module re-states them at the start of the first user turn (if `nudge.runOnFirstMessage` is on) and at the start of every Nth user turn (`nudge.everyNTurns`).
 
-- On `before_agent_start` — once per run, after input handling, and only for real user turns (the auto-rename forced round is skipped) — the handler returns a hidden `custom_message` with the rules text when the turn count (compaction-aware) is the first turn or a multiple of N.
+- On `before_agent_start` — once per run, after input handling, and only for real user turns (runs started by custom messages are skipped) — the handler returns a hidden `custom_message` with the rules text when the turn count (compaction-aware) is the first turn or a multiple of N.
 - The message rides in the **same run** as the user's real prompt: the model reads it as standing context and responds once, to the real prompt. It never gets its own response turn.
 - `display: false` hides it from the TUI. The entry persists in the session file and participates in compaction like any other message; once compacted away, the next scheduled turn simply re-injects.
 
@@ -96,12 +97,12 @@ The actual file removal happens in the post-switch `withSession` callback, after
 
 | Command | Subcommands / args | What each does |
 |---|---|---|
-| `/auto-rename` | `on` · `off` · `status` · *(none)* | enable · disable · show state · toggle |
+| `/auto-rename` | *(none)* | toggle pause/resume |
 | `/nudge` | `on` · `off` · `status` · *(none)* | enable · disable · show state · toggle |
 | `/open-session` | `new`/`here` · `open` · `new <path>` · *(none)* | new here · open existing · new in dir · action picker |
 | `/close-session` | *(none)* | close pi, deleting the session first if it has a conversation |
 
-`/auto-rename`, `/nudge`, and `/open-session` have true subcommands (a keyword switches behavior); `/close-session` takes no args. (`/compact` is pi's built-in, not registered here.)
+`/nudge` and `/open-session` have true subcommands (a keyword switches behavior); `/auto-rename` and `/close-session` take no args. (`/compact` is pi's built-in, not registered here.)
 
 ## Configuration
 
@@ -110,10 +111,9 @@ The actual file removal happens in the post-switch `withSession` callback, after
 ```json
 {
   "autorename": {
-    "instructionPrefix": "",
     "runAfterFirstTurn": true,
     "refreshTurns": 5,
-    "removeEntries": true
+    "debug": false
   },
   "nudge": {
     "everyNTurns": 10,
@@ -128,10 +128,9 @@ The actual file removal happens in the post-switch `withSession` callback, after
 
 ### `autorename`
 
-- `autorename.instructionPrefix` — prepended to the injected rename instruction (not the system prompt). Use it to add a directive or codeword to the forced rename round. Default `""` (no prefix).
 - `autorename.runAfterFirstTurn` — rename after the first settled turn, in addition to the periodic schedule. Default `true`.
 - `autorename.refreshTurns` — re-evaluate the session title every N settled turns. `0` = no periodic re-rename (only the first-turn rename, if enabled). Default `5`.
-- `autorename.removeEntries` — physically remove the forced rename entries from the session file at the follow-up settle (preferred — they vanish from the TUI and model context entirely). When the block can't be safely removed, falls back to `context_edit` masking. Default `true`.
+- `autorename.debug` — show a per-request breakdown of each rename (prefill / think / respond tokens, finish reason, wall time) as a notification. Default `false`.
 
 ### `nudge`
 
@@ -148,7 +147,8 @@ The actual file removal happens in the post-switch `withSession` callback, after
 pi-context-plugin/
 ├── src/
 │   ├── index.ts          # entry point, registers all features (order matters)
-│   ├── auto-rename.ts    # session auto-rename: forced-round retitle + /auto-rename + per-session state
+│   ├── auto-rename.ts    # session auto-rename: out-of-band retitle + /auto-rename + per-session state
+│   ├── provider-call.ts  # shared wire helpers: wireApi / modelKey / requestHeaders / cached-token extraction
 │   ├── rules-nudge.ts    # periodic re-injection of standing rules (before_agent_start)
 │   ├── open-session/     # /open-session + /close-session: session launcher (new here / new in dir / open existing / delete+new / close)
 │   │   ├── index.ts      #   re-exports the commands + empty-session cleanup
