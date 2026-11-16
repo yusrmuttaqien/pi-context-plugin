@@ -10,6 +10,8 @@
  * - empty-session cleanup (src/open-session): removes empty sessions
  * - auto-rename (src/auto-rename): ghost-forced session naming via
  *   set_session_name tool + agent_before_settle injection/removal
+ * - rules-nudge (src/rules-nudge): re-injects standing rules at the start
+ *   of every Nth user turn (hidden custom_message, before_agent_start)
  *
  * Usage:
  *   pi --extension ./src/index.ts
@@ -19,6 +21,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { registerOpenSession, registerCloseSession, registerEmptySessionCleanup } from "./open-session";
 import { scaffoldSettings } from "./settings";
 import { registerAutoRename } from "./auto-rename";
+import { registerRulesNudge } from "./rules-nudge";
 
 export default function (pi: ExtensionAPI) {
 	scaffoldSettings();
@@ -26,4 +29,5 @@ export default function (pi: ExtensionAPI) {
 	registerCloseSession(pi);
 	registerEmptySessionCleanup(pi);
 	registerAutoRename(pi);
+	registerRulesNudge(pi);
 }
