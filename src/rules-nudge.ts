@@ -7,10 +7,11 @@
  * the start of every Nth user turn:
  *
  * - `before_agent_start` fires once per run, after input handling. When
- *   the user-turn count (compaction-aware) is the first turn (if
+ *   the current user turn (compaction-aware) is the first turn (if
  *   `nudge.runOnFirstMessage` is on) or a multiple of N, the handler
- *   returns a hidden `custom_message` with the rules text. Both are
- *   skipped while the nudge is paused for the session.
+ *   returns a hidden `custom_message` with the rules text. So with
+ *   `everyNTurns: 5` the injections land on user turns 1, 5, 10, 15, ...
+ *   Both are skipped while the nudge is paused for the session.
  * - The message rides in the SAME run as the user's real prompt: the
  *   model reads it as standing context and responds once, to the real
  *   prompt. It never gets its own response turn.
@@ -105,20 +106,39 @@ function resolveRules(
   return { rules: fallback.trim(), source: "fallback", fileName: null };
 }
 
+/** True for a stored user message entry. */
+function isUserMessageEntry(e: any): boolean {
+  return e?.type === "message" && e.message?.role === "user";
+}
+
 /**
- * Count user turns in the active branch (compaction-aware). The current
- * turn's user message is already processed when before_agent_start
- * fires, so the count includes it: injection lands on turns N, 2N, 3N,
- * ... After compaction the count resets and the cycle continues from
- * the reduced branch. Returns null when the API is unavailable (skip).
+ * Return the CURRENT user turn number (1-based, compaction-aware), counting the
+ * turn that is starting this run.
+ *
+ * Pi has not appended the running prompt when before_agent_start fires, so the
+ * raw count of user entries on the branch is one short of the turn number: it is
+ * 0 on the first prompt. Read as a turn number, that raw count moves the periodic
+ * injection from turns N, 2N, ... to N+1, 2N+1, ... (turn 1 comes from `0 % N`
+ * instead of from `runOnFirstMessage`), and `turns === 1` then fires on turn 2.
+ * Verified against session files with `everyNTurns: 5`, which injected after user
+ * turns 1, 2 and 6.
+ *
+ * The +1 is skipped when the tail of the branch is already a user message, which
+ * is what a Pi build that appends the prompt before the hook would look like. The
+ * one case that still reads one turn low is a prompt that follows an aborted run
+ * with no assistant output, where the tail is the previous turn's user message.
+ *
+ * After compaction the count restarts from the retained range, so the cycle
+ * continues from the reduced branch. Returns null when the API is unavailable
+ * (skip).
  */
 function countUserTurns(ctx: { sessionManager?: unknown }): number | null {
   const sm = ctx.sessionManager as any;
   const entries = sm?.buildContextEntries?.();
   if (!Array.isArray(entries)) return null;
-  return entries.filter(
-    (e: any) => e?.type === "message" && e.message?.role === "user",
-  ).length;
+  const counted = entries.filter(isUserMessageEntry).length;
+  const promptAlreadyStored = isUserMessageEntry(entries[entries.length - 1]);
+  return counted + (promptAlreadyStored ? 0 : 1);
 }
 
 /**
@@ -211,6 +231,8 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
 
     const settings = loadSettings().nudge;
 
+    // Current turn number, including the prompt that started this run, so the
+    // two checks below select turns 1, N, 2N, 3N, ...
     const turns = countUserTurns(ctx);
     if (turns === null) return;
 

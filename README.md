@@ -61,7 +61,7 @@ Best-effort: failures are silent.
 
 Standing rules stated in the leading system prompt fall out of the model's attention as tool output accumulates. This module re-states them at the start of the first user turn (if `nudge.runOnFirstMessage` is on) and at the start of every Nth user turn (`nudge.everyNTurns`).
 
-- On `before_agent_start` — once per run, after input handling, and only for real user turns (runs started by custom messages are skipped) — the handler returns a hidden `custom_message` with the rules text when the turn count (compaction-aware) is the first turn or a multiple of N.
+- On `before_agent_start` — once per run, after input handling, and only for real user turns (runs started by custom messages are skipped) — the handler returns a hidden `custom_message` with the rules text when the current user turn (compaction-aware, 1-based, counting the prompt that started the run) is the first turn or a multiple of N. Pi has not appended that prompt when the hook fires, so the stored user-message count is one short of the turn number and the module adds it back: an injected turn lands on 1, N, 2N, 3N, ...
 - The message rides in the **same run** as the user's real prompt: the model reads it as standing context and responds once, to the real prompt. It never gets its own response turn.
 - `display: false` hides it from the TUI. The entry persists in the session file and participates in compaction like any other message; once compacted away, the next scheduled turn simply re-injects.
 
@@ -134,7 +134,7 @@ The actual file removal happens in the post-switch `withSession` callback, after
 
 ### `nudge`
 
-- `nudge.everyNTurns` — re-inject the rules at the start of every Nth user turn (turns counted from the compaction-aware branch, so the cycle continues across compactions). `0` (or negative) disables the periodic re-injection. Default `10`.
+- `nudge.everyNTurns` — re-inject the rules at the start of every Nth user turn, counting from 1 on the first prompt of the session (turns counted from the compaction-aware branch, so the cycle continues across compactions). With `runOnFirstMessage: true` and `everyNTurns: 10`, injections land on turns 1, 10, 20, 30, ... `0` (or negative) disables the periodic re-injection. Default `10`.
 - `nudge.runOnFirstMessage` — also inject the rules on the very first user message of the session. Useful when the rules aren't already in the system prompt. Default `true`.
 - `nudge.preamble` — text prepended to the rules in the injected message. Default is the built-in reminder preamble (`[Automatic reminder — no reply needed; ...]`); set `""` to send the rules bare.
 - `nudge.overrideRulesFile` — a **project-local** override: if a file with this name exists in the current working directory and is non-empty, it is used as the rules (highest precedence). Looked up at injection time. Empty = disabled. Default `""`.
