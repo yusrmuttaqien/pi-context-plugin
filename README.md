@@ -149,7 +149,10 @@ pi-context-plugin/
 │   ├── index.ts          # entry point, registers all features (order matters)
 │   ├── auto-rename.ts    # session auto-rename: out-of-band retitle + /auto-rename + per-session state
 │   ├── provider-call.ts  # shared wire helpers: wireApi / modelKey / requestHeaders / cached-token extraction
-│   ├── rules-nudge.ts    # periodic re-injection of standing rules (before_agent_start)
+│   ├── rules-nudge/      # periodic re-injection of standing rules (before_agent_start)
+│   │   ├── index.ts      #   the hook, the /nudge command, the status pill
+│   │   ├── entries.ts    #   session-entry counting (user-turn numbering, pause flag). No plugin imports, so it is testable
+│   │   └── rules.ts      #   rules text resolution and the source label shown in the notice. No plugin imports
 │   ├── open-session/     # /open-session + /close-session: session launcher (new here / new in dir / open existing / delete+new / close)
 │   │   ├── index.ts      #   re-exports the commands + empty-session cleanup
 │   │   ├── command.ts    #   /open-session + /close-session commands + session_shutdown cleanup
@@ -159,6 +162,19 @@ pi-context-plugin/
 │   ├── prompts.ts        # prompt builders (rename instruction + rules reminder preamble)
 │   ├── settings.ts       # config: autorename + nudge namespaces, migration, scaffolding
 │   └── status.ts         # footer status pills (themed setStatus) + guarded notify
+├── test/                 # node --test suites for the leaf modules above
+│   ├── entries.test.ts   #   user-turn numbering, pause flag
+│   └── rules.test.ts     #   resolution precedence, ~ expansion, source labels
 ├── package.json
 └── README.md
 ```
+
+## Tests
+
+```sh
+npm test
+```
+
+`npm test` runs `node --test "test/*.test.ts"`. No dependencies and no build step: Node runs the TypeScript sources directly through its own type stripping, so use Node 22.18 or newer.
+
+This is why `src/rules-nudge/entries.ts` and `src/rules-nudge/rules.ts` import nothing of their own. Keep them free of plugin imports and they stay testable. Pi loads the extension through Bun, which resolves the `.js` import specifiers to their `.ts` files, and the tests run the same sources through Node. Neither path needs a build step.
