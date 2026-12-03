@@ -75,7 +75,8 @@ export class WithHeader implements Component {
 }
 
 // A grouped, internally-scrolling list: bold directory headers above their
-// sessions, with the selection kept in view and a (n/total) indicator.
+// sessions, with the selection kept in view, wrap-around navigation, and a
+// (n/total) indicator.
 export type ListRow =
   | { kind: "header"; text: string }
   | { kind: "item"; value: string; label: string; description: string; dim?: boolean }
@@ -226,14 +227,15 @@ export class GroupedList implements Component {
       this.requestRender?.();
       return;
     }
+    const total = this.itemRowIdx.length;
     if (this.kb.matches(data, "tui.select.up")) {
-      if (this.selected > 0) {
-        this.selected--;
+      if (total > 1) {
+        this.selected = (this.selected - 1 + total) % total;
         this.ensureVisible();
       }
     } else if (this.kb.matches(data, "tui.select.down")) {
-      if (this.selected < this.itemRowIdx.length - 1) {
-        this.selected++;
+      if (total > 1) {
+        this.selected = (this.selected + 1) % total;
         this.ensureVisible();
       }
     } else if (this.kb.matches(data, "tui.select.confirm")) {
