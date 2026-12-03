@@ -7,7 +7,7 @@
  * The config is namespaced by feature:
  *   {
  *     "autorename": { runAfterFirstTurn, refreshTurns, debug },
- *     "nudge": { everyNModelTurns, runOnFirstMessage, preamble, overrideRulesFile, rulesFallback, rulesFile }
+ *     "nudge": { everyNModelTurns, runOnFirstMessage, preamble, overrideCWDRulesFile, rulesFallback, rulesFile }
  *   }
  *
  * loadSettings() and scaffoldSettings() transparently migrate the old flat
@@ -70,22 +70,30 @@ export interface NudgeSettings {
 	 */
 	preamble: string;
 	/**
-	 * Project-local rules override. If a file with this name exists in the
-	 * current working directory and is non-empty, it is used as the rules in
-	 * preference to rulesFile and rulesFallback. Looked up at injection time,
-	 * so a new file is picked up without a reload. While one is in effect the
-	 * status pill shows `nudge: <filename>`. Empty = disabled. Default: "".
+	 * Filename of the project-local rules override, looked up in the current
+	 * working directory at injection time. A non-empty file there supplies the
+	 * rules instead of rulesFile and rulesFallback, so creating or editing it is
+	 * picked up without a reload. While one is in effect the status pill shows
+	 * `nudge: <filename>`.
+	 *
+	 * Write the string `@global-rules@` inside that file where the rulesFile
+	 * text should appear, so a project can add to the global rules instead of
+	 * replacing them.
+	 *
+	 * Must end in `.md`. Empty = disabled. Default: "NUDGE.md".
 	 */
-	overrideRulesFile: string;
+	overrideCWDRulesFile: string;
 	/**
-	 * Inline rules text (FALLBACK). Used only when overrideRulesFile and rulesFile
-	 * are empty, missing, or unreadable.
+	 * Inline rules text (FALLBACK). Used only when overrideCWDRulesFile and
+	 * rulesFile are empty, missing, unreadable, or rejected for not ending in
+	 * `.md`.
 	 */
 	rulesFallback: string;
 	/**
-	 * Path to a file with the rules text (PRIMARY — takes precedence over
-	 * rulesFallback). Read at injection time (a leading `~` expands to the
-	 * home directory), so edits apply without a reload.
+	 * Path to a file with the rules text (PRIMARY over rulesFallback, and the
+	 * text that the `@global-rules@` placeholder expands to). Read at injection
+	 * time (a leading `~` expands to the home directory), so edits apply without
+	 * a reload. Must end in `.md`.
 	 */
 	rulesFile: string;
 }
@@ -105,7 +113,7 @@ export const DEFAULT_SETTINGS: ContextPluginSettings = {
 		everyNModelTurns: 10,
 		runOnFirstMessage: true,
 		preamble: DEFAULT_RULES_PREAMBLE,
-		overrideRulesFile: "",
+		overrideCWDRulesFile: "NUDGE.md",
 		rulesFallback: "",
 		rulesFile: "",
 	},
@@ -176,9 +184,11 @@ function normalize(raw: Record<string, unknown>): ContextPluginSettings {
 				nudgeRaw.preamble,
 				DEFAULT_SETTINGS.nudge.preamble,
 			),
-			overrideRulesFile: coerceString(
-				nudgeRaw.overrideRulesFile,
-				DEFAULT_SETTINGS.nudge.overrideRulesFile,
+			// The old overrideRulesFile key is the same setting under a clearer
+			// name, so its value carries over.
+			overrideCWDRulesFile: coerceString(
+				nudgeRaw.overrideCWDRulesFile ?? nudgeRaw.overrideRulesFile,
+				DEFAULT_SETTINGS.nudge.overrideCWDRulesFile,
 			),
 			// rulesFallback was `rules`; read the old key as a migration
 			// fallback so existing configs carry over on the next scaffold.

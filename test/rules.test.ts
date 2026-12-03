@@ -11,10 +11,15 @@ import assert from "node:assert/strict";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { resolveRules, rulesSourceLabel } from "../src/rules-nudge/rules.ts";
+import {
+  GLOBAL_RULES_PLACEHOLDER,
+  resolveRules,
+  rulesNotice,
+} from "../src/rules-nudge/rules.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "rules-nudge-test-"));
 after(() => rmSync(tmp, { recursive: true, force: true }));
+
 
 const dir = (name: string): string => {
   const path = join(tmp, name);
@@ -29,80 +34,135 @@ const write = (rel: string, text: string): string => {
   return path;
 };
 
-test("the project override wins over rulesFile and rulesFallback", () => {
-  const projectDir = dir("project");
-  write("project/.pi-rules.md", "  project rules  ");
-  const globalFile = write("global/GLOBAL_RULES.md", "global rules");
-
-  const resolved = resolveRules(".pi-rules.md", globalFile, "inline rules", projectDir);
-  assert.equal(resolved.rules, "project rules");
-  assert.equal(resolved.source, "override");
-  assert.equal(resolved.fileName, ".pi-rules.md");
+/** Resolve with a project directory that holds no override file. */
+const bare = (name: string) => ({
+  cwd: dir(name),
+  rulesFile: write(`${name}/GLOBAL_RULES.md`, "global rules"),
 });
 
-test("an absent or empty override falls through to the next source", () => {
-  const projectDir = dir("fallthrough");
-  const globalFile = write("fallthrough/GLOBAL_RULES.md", "global rules");
-
-  const missing = resolveRules(".pi-rules.md", globalFile, "inline rules", projectDir);
-  assert.equal(missing.source, "file");
-  assert.equal(missing.rules, "global rules");
-
-  write("fallthrough/.pi-rules.md", "   \n");
-  const empty = resolveRules(".pi-rules.md", globalFile, "inline rules", projectDir);
-  assert.equal(empty.source, "file");
+test("the configured rulesFile supplies the rules and the notice names it", () => {
+  const { cwd, rulesFile } = bare("base");
+  const resolved = resolveRules("NUDGE.md", rulesFile, "inline rules", cwd);
+  assert.equal(resolved.rules, "global rules");
+  assert.equal(resolved.usedBaseDirectly, true);
+  assert.equal(resolved.baseLabel, `GLOBAL_RULES.md`);
+  assert.deepEqual(resolved.warnings, []);
 });
 
-test("an unreadable rulesFile falls through to the inline fallback", () => {
-  const resolved = resolveRules(
-    "",
-    join(tmp, "does-not-exist", "GLOBAL_RULES.md"),
-    "  inline rules  ",
-    tmp,
+test("the notice names every file that supplied text, in the order the text appears", () => {
+  dir("notice-a");
+  write("notice-a/GLOBAL_RULES.md", "global rules");
+  const onlyBase = resolveRules("", `${tmp}/notice-a/GLOBAL_RULES.md`, "", join(tmp, "notice-a"));
+  assert.equal(rulesNotice(onlyBase), "applied rules from GLOBAL_RULES.md.");
+
+  const inlineBase = resolveRules("", "", "inline rules", dir("notice-b"));
+  assert.equal(rulesNotice(inlineBase), "applied rules from inline rulesFallback.");
+
+  const { cwd, rulesFile } = bare("notice-c");
+  write("notice-c/NUDGE.md", `project rules\n${GLOBAL_RULES_PLACEHOLDER}`);
+  const both = resolveRules("NUDGE.md", rulesFile, "", cwd);
+  assert.equal(
+    rulesNotice(both),
+    "applied rules from NUDGE.md + GLOBAL_RULES.md.",
   );
-  assert.equal(resolved.source, "fallback");
+
+  dir("notice-d");
+  write("notice-d/NUDGE.md", "project rules");
+  const projectOnly = resolveRules("NUDGE.md", "", "", join(tmp, "notice-d"));
+  assert.equal(
+    rulesNotice(projectOnly),
+    "applied rules from NUDGE.md.",
+  );
+});
+
+test("the notice reports an ignored config value instead of dropping it silently", () => {
+  const resolved = resolveRules("", `${tmp}/global/rules.txt`, "inline rules", dir("notice-e"));
+  assert.equal(
+    rulesNotice(resolved),
+    "applied rules from inline rulesFallback. Ignored nudge.rulesFile: must end in .md.",
+  );
+
+  const nothing = resolveRules("", `${tmp}/global/rules.txt`, "", dir("notice-f"));
+  assert.equal(
+    rulesNotice(nothing),
+    "nothing injected. Ignored nudge.rulesFile: must end in .md.",
+  );
+});
+
+test("the default NUDGE.md in the working directory supplies the rules instead", () => {
+  const { cwd, rulesFile } = bare("override");
+  write("override/NUDGE.md", "  project rules  ");
+  const resolved = resolveRules("NUDGE.md", rulesFile, "inline rules", cwd);
+  assert.equal(resolved.rules, "project rules");
+  assert.equal(resolved.usedOverride, true);
+  assert.equal(resolved.usedBaseDirectly, false);
+  assert.equal(resolved.overrideName, "NUDGE.md");
+});
+
+test("an empty or absent override falls through to the global rules", () => {
+  const { cwd, rulesFile } = bare("fallthrough");
+  write("fallthrough/NUDGE.md", "   \n");
+  const resolved = resolveRules("NUDGE.md", rulesFile, "inline rules", cwd);
+  assert.equal(resolved.rules, "global rules");
+  assert.equal(resolved.usedOverride, false);
+});
+
+test("the placeholder pulls the global rules in, wherever it is written", () => {
+  const { cwd, rulesFile } = bare("splice");
+  write(
+    "splice/NUDGE.md",
+    [`# This repo only`, `use pnpm`, GLOBAL_RULES_PLACEHOLDER, ``, `Last word.`, GLOBAL_RULES_PLACEHOLDER].join("\n"),
+  );
+  const resolved = resolveRules("NUDGE.md", rulesFile, "inline rules", cwd);
+  assert.equal(resolved.rules, ["# This repo only", "use pnpm", "global rules", "", "Last word.", "global rules"].join("\n"));
+  assert.equal(resolved.splicedBase, true);
+  assert.equal(resolved.overrideName, "NUDGE.md");
+  assert.equal(resolved.baseLabel, `GLOBAL_RULES.md`);
+});
+
+test("a placeholder inside the global rules is not expanded again", () => {
+  const { cwd } = bare("recursive");
+  const rulesFile = write("recursive/GLOBAL_RULES.md", `global text ${GLOBAL_RULES_PLACEHOLDER}`);
+  write("recursive/NUDGE.md", `project text ${GLOBAL_RULES_PLACEHOLDER}`);
+  const resolved = resolveRules("NUDGE.md", rulesFile, "", cwd);
+  assert.equal(resolved.rules, `project text global text ${GLOBAL_RULES_PLACEHOLDER}`);
+});
+
+test("a placeholder with no global rules leaves nothing and says so", () => {
+  const cwd = dir("nosplice");
+  write("nosplice/NUDGE.md", `project text ${GLOBAL_RULES_PLACEHOLDER}`);
+  const resolved = resolveRules("NUDGE.md", "", "", cwd);
+  assert.equal(resolved.rules, "project text");
+  assert.equal(resolved.splicedBase, false);
+  assert.match(resolved.warnings.join(" "), /no global rules to splice/);
+});
+
+test("a rules path that does not end in .md is ignored and reported", () => {
+  const cwd = dir("badsuffix");
+  const resolved = resolveRules("", join(cwd, "GLOBAL_RULES.txt"), "inline rules", cwd);
   assert.equal(resolved.rules, "inline rules");
+  assert.equal(resolved.baseLabel, "inline rulesFallback");
+  assert.match(resolved.warnings.join(" "), /ignored nudge\.rulesFile: must end in \.md/);
+
+  const upper = resolveRules("", write("badsuffix/RULES.MD", "upper case suffix"), "", cwd);
+  assert.equal(upper.rules, "upper case suffix");
 });
 
-test("with no file configured, the inline fallback is used", () => {
-  const resolved = resolveRules("", "", "fallback rules", tmp);
-  assert.equal(resolved.source, "fallback");
-  assert.equal(resolved.rules, "fallback rules");
+test("an override name that does not end in .md is ignored and reported", () => {
+  const { cwd, rulesFile } = bare("badoverride");
+  write("badoverride/rules.md", "project rules");
+  const resolved = resolveRules("rules.markdown", rulesFile, "inline rules", cwd);
+  assert.equal(resolved.rules, "global rules");
+  assert.equal(resolved.usedOverride, false);
+  assert.match(
+    resolved.warnings.join(" "),
+    /ignored nudge\.overrideCWDRulesFile: must end in \.md/,
+  );
 });
 
-test("a leading ~ in rulesFile expands to the home directory", () => {
-  // os.homedir() honours $HOME, so pointing it at the temp directory makes a
-  // ~/ path resolvable without writing into the real home.
-  const home = process.env.HOME;
-  process.env.HOME = tmp;
-  try {
-    write("home-rules/GLOBAL_RULES.md", "home rules");
-    const resolved = resolveRules("", "~/home-rules/GLOBAL_RULES.md", "", tmp);
-    assert.equal(resolved.source, "file");
-    assert.equal(resolved.rules, "home rules");
-  } finally {
-    process.env.HOME = home;
-  }
-});
-
-test("rulesSourceLabel shows the file the rules came from", () => {
-  const home = "/Users/tester";
-  const originalHome = process.env.HOME;
-  process.env.HOME = home;
-  try {
-    const file = { rules: "r", source: "file" as const, fileName: null };
-    assert.equal(
-      rulesSourceLabel(file, "/tmp", `${home}/Documents/GLOBAL_RULES.md`),
-      "~/Documents/GLOBAL_RULES.md",
-    );
-    assert.equal(rulesSourceLabel(file, "/tmp", "/etc/rules/global.md"), "/etc/rules/global.md");
-
-    const override = { rules: "r", source: "override" as const, fileName: ".pi-rules.md" };
-    assert.equal(rulesSourceLabel(override, "/repo/app", ""), "/repo/app/.pi-rules.md");
-
-    const fallback = { rules: "r", source: "fallback" as const, fileName: null };
-    assert.equal(rulesSourceLabel(fallback, "/repo", ""), "inline rulesFallback");
-  } finally {
-    process.env.HOME = originalHome;
-  }
+test("with nothing usable configured, nothing is resolved", () => {
+  const resolved = resolveRules("", "", "", dir("empty"));
+  assert.equal(resolved.rules, "");
+  assert.equal(resolved.usedBaseDirectly, false);
+  assert.deepEqual(resolved.warnings, []);
 });

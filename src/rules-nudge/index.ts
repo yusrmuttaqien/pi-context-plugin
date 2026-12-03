@@ -25,14 +25,20 @@
  *   When a compaction drops it, the count restarts over the retained range,
  *   so the nudge stays quiet until another N model turns build up.
  *
- * Rules text resolution lives in rules.ts (precedence order:
- * `nudge.overrideRulesFile`, looked up in the current working directory, then
- * `nudge.rulesFile`, then `nudge.rulesFallback`, all read at injection time).
- * The injection notice names the file the rules came from, and the status pill
- * shows `nudge: <filename>` while an override is in effect.
+ * Rules text resolution lives in rules.ts, in two layers, both read at
+ * injection time:
+ * 1. `nudge.overrideCWDRulesFile` (default `NUDGE.md`), looked up in the
+ *    current working directory. Writing `@global-rules@` inside that file pulls
+ *    in the global rules at that spot, so a project can add to them.
+ * 2. `nudge.rulesFile`, then `nudge.rulesFallback`.
+ * Both paths must end in `.md`, and an ignored value is reported instead of
+ * dropped silently. The injection notice names every file that supplied text,
+ * and the status pill shows `nudge: <filename>` while an override is in effect.
+ * On the first injection of a session the notice also says which file to create
+ * to override the rules for the current directory.
  *
  * Config: `nudge` block in pi-context-plugin-config.json (everyNModelTurns,
- * runOnFirstMessage, overrideRulesFile, rulesFile, rulesFallback). The nudge is
+ * runOnFirstMessage, overrideCWDRulesFile, rulesFile, rulesFallback). The nudge is
  * active by default; `/nudge` pauses/resumes it per session (persisted via a
  * CustomEntry flag, mirroring the auto-rename toggle).
  */
@@ -46,10 +52,16 @@ import {
   NUDGE_PAUSED_CUSTOM_TYPE,
   contextEntries,
   countModelTurnsSinceNudge,
+  countNudgeMessages,
   countUserTurns,
   readNudgePausedFlag,
 } from "./entries.js";
-import { findOverrideRulesFile, resolveRules, rulesSourceLabel } from "./rules.js";
+import {
+  GLOBAL_RULES_PLACEHOLDER,
+  findOverrideRulesFile,
+  resolveRules,
+  rulesNotice,
+} from "./rules.js";
 
 export function registerRulesNudge(pi: ExtensionAPI): void {
   // Per-session pause flag. Active by default; restored from the persisted
@@ -63,11 +75,11 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
       setPill(ctx, "nudge", "off", "nudge: off");
       return;
     }
-    const overrideRulesFile = findOverrideRulesFile(
-      loadSettings().nudge.overrideRulesFile,
+    const overrideFile = findOverrideRulesFile(
+      loadSettings().nudge.overrideCWDRulesFile,
       ctx.cwd,
     );
-    if (overrideRulesFile) setPill(ctx, "nudge", "busy", `nudge: ${overrideRulesFile}`);
+    if (overrideFile) setPill(ctx, "nudge", "busy", `nudge: ${overrideFile}`);
     else clearPill(ctx, "nudge");
   };
 
@@ -136,17 +148,31 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
     if (!onFirstMessage && !onSchedule) return;
 
     const resolved = resolveRules(
-      settings.overrideRulesFile,
+      settings.overrideCWDRulesFile,
       settings.rulesFile,
       settings.rulesFallback,
       ctx.cwd,
     );
-    if (!resolved.rules) return;
 
-    notify(
-      ctx,
-      `Rules nudge: applied rules from ${rulesSourceLabel(resolved, ctx.cwd, settings.rulesFile)}.`,
-    );
+    // A config value that had to be ignored gets a notice even when nothing was
+    // injected, because it would otherwise look like the feature stopped working.
+    if (!resolved.rules) {
+      if (resolved.warnings.length) {
+        notify(ctx, `Rules nudge: ${rulesNotice(resolved)}`, "warning");
+      }
+      return;
+    }
+
+    // The hint about a project override is shown once per session, and never
+    // while an override is already supplying the rules.
+    const hint =
+      settings.overrideCWDRulesFile &&
+      !resolved.usedOverride &&
+      countNudgeMessages(entries) === 0
+        ? ` Create ${settings.overrideCWDRulesFile} here to override (${GLOBAL_RULES_PLACEHOLDER} inside keeps these rules).`
+        : "";
+
+    notify(ctx, `Rules nudge: ${rulesNotice(resolved)}${hint}`);
     syncStatus(ctx);
 
     return {

@@ -11,6 +11,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   countModelTurnsSinceNudge,
+  countNudgeMessages,
   countUserTurns,
   readNudgePausedFlag,
 } from "../src/rules-nudge/entries.ts";
@@ -68,6 +69,12 @@ test("countUserTurns skips the +1 when the prompt is already stored", () => {
   // A branch ending in a user message is what a Pi build that appends the
   // prompt before the hook looks like, and also an aborted run with no output.
   assert.equal(countUserTurns([user(), assistant(), user()]), 2);
+});
+
+test("countNudgeMessages counts only injected rules messages", () => {
+  assert.equal(countNudgeMessages([]), 0);
+  assert.equal(countNudgeMessages([user(), assistant(), otherCustomMessage()]), 0);
+  assert.equal(countNudgeMessages([nudge(), user(), nudge()]), 2);
 });
 
 test("readNudgePausedFlag reads the latest pause flag, defaulting to active", () => {

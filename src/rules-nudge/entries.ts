@@ -68,6 +68,15 @@ export function countModelTurnsSinceNudge(entries: any[]): number {
 }
 
 /**
+ * How many rules messages have already been injected on this branch. Zero means
+ * the run that is starting would be the first, which is when the notice may add
+ * its one-time hint.
+ */
+export function countNudgeMessages(entries: any[]): number {
+  return entries.filter(isNudgeMessageEntry).length;
+}
+
+/**
  * Return the CURRENT user turn number (1-based, compaction-aware), counting the
  * turn that is starting this run. Used only for the first-message rule.
  *

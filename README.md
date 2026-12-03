@@ -64,17 +64,38 @@ Standing rules stated in the leading system prompt fall out of the model's atten
 The unit is the **model turn**, which is one assistant response. A user prompt runs many model turns, and parallel tool calls inside one response count as one turn. So the counter measures how far the conversation has actually run, not how many times you pressed enter, and it carries across user prompts: a heavy prompt that takes ten model requests schedules the next injection on the following prompt.
 
 - On `before_agent_start` — once per run, after input handling, and only for real user turns (runs started by custom messages are skipped) — the handler returns a hidden `custom_message` with the rules text when the current user turn is the first turn, or when `everyNModelTurns` or more assistant messages sit on the compaction-aware branch after the last injected rules message. The injected message is itself the marker, so injecting resets the count with no stored state, and the count survives `/reload`, a restart, and `pi --resume`. A compaction that drops the marker restarts the count over the retained range, so the nudge waits for another full N turns instead of firing right after compaction.
-- Every injection notifies which file supplied the rules, so a project override or an accidental fall back to `rulesFallback` is visible from the chat.
+- Every injection notifies which files supplied the rules, by filename, in the order the text appears. A project override, a spliced global file, or an accidental fall back to `rulesFallback` is then visible from the chat:
+
+  ```
+  Rules nudge: applied rules from GLOBAL_RULES.md. Create NUDGE.md here to override (@global-rules@ inside keeps these rules).
+  Rules nudge: applied rules from NUDGE.md + GLOBAL_RULES.md.
+  Rules nudge: nothing injected. Ignored nudge.rulesFile: must end in .md.
+  ```
+
+  The `Create NUDGE.md here` hint appears on the first injection of a session only, and never while an override is already supplying the rules.
 - The message rides in the **same run** as the user's real prompt: the model reads it as standing context and responds once, to the real prompt. It never gets its own response turn.
 - `display: false` hides it from the TUI. The entry persists in the session file and participates in compaction like any other message. A compaction that drops it restarts the count over the retained range, so the nudge waits for another full N model turns.
 
-**Rules text resolution** (precedence order):
+**Rules text resolution** (two layers, highest first):
 
-1. `nudge.overrideRulesFile` — a file looked up in the **current working directory** (a project-local override). If it exists and is non-empty, it wins. Read at injection time, so a new file is picked up without a reload; while in effect the status pill shows `nudge: <filename>`.
+1. `nudge.overrideCWDRulesFile` (default `NUDGE.md`) — a file looked up in the **current working directory**. If it exists and is non-empty, it wins. Read at injection time, so a new file is picked up without a reload; while in effect the status pill shows `nudge: <filename>`.
 2. `nudge.rulesFile` — a fixed path (a leading `~` expands to the home directory), read at injection time so edits apply without a reload.
 3. `nudge.rulesFallback` — inline rules text, used when the above are empty or unreadable.
 
-If all three are empty, no injection happens.
+A project file that contains the string `@global-rules@` gets the layer-2 text spliced in at that spot, so a repo can add to the global rules instead of replacing them:
+
+```md
+# This repo only
+Use pnpm, never npm.
+
+@global-rules@
+```
+
+Every occurrence is replaced, and the spliced text is never scanned again, so writing the placeholder inside the global file keeps it literal. When there is no layer-2 text to splice, the notice says so.
+
+`nudge.rulesFile` and `nudge.overrideCWDRulesFile` must end in `.md`, any letter case. A value that does not is ignored, and the notice reports which key was ignored rather than going quiet.
+
+If every layer is empty, no injection happens.
 
 - **`/nudge`** toggles the feature per session (`on` / `off` / `status`; no argument flips). The nudge is **active by default**. State is stored as a per-session custom entry (survives restarts and session switches, never sent to the LLM).
 
@@ -122,7 +143,7 @@ The actual file removal happens in the post-switch `withSession` callback, after
     "everyNModelTurns": 10,
     "runOnFirstMessage": true,
     "preamble": "[Automatic reminder — no reply needed; just apply these standing rules to the current task.]",
-    "overrideRulesFile": "",
+    "overrideCWDRulesFile": "NUDGE.md",
     "rulesFallback": "",
     "rulesFile": ""
   }
@@ -140,9 +161,9 @@ The actual file removal happens in the post-switch `withSession` callback, after
 - `nudge.everyNModelTurns` — re-inject the rules once N model turns (assistant responses) have run since the last injected rules message. The count is read from the compaction-aware branch, so it survives reloads and resumes, and one heavy prompt can schedule the next injection by itself. Minimum `1`, a lower value falls back to the default; use a large value to disable the periodic re-injection. Default `10`. The old `everyNTurns` key counted user turns; its value is not carried over, because the unit changed.
 - `nudge.runOnFirstMessage` — also inject the rules on the very first user message of the session. Useful when the rules aren't already in the system prompt. Default `true`.
 - `nudge.preamble` — text prepended to the rules in the injected message. Default is the built-in reminder preamble (`[Automatic reminder — no reply needed; ...]`); set `""` to send the rules bare.
-- `nudge.overrideRulesFile` — a **project-local** override: if a file with this name exists in the current working directory and is non-empty, it is used as the rules (highest precedence). Looked up at injection time. Empty = disabled. Default `""`.
-- `nudge.rulesFile` — path to a rules file (a leading `~` expands to the home directory), read at injection time. Takes precedence over `rulesFallback`. Default `""`.
-- `nudge.rulesFallback` — inline rules text, used when `overrideRulesFile` and `rulesFile` are empty, missing, or unreadable. With all three empty, no injection happens. Default `""`.
+- `nudge.overrideCWDRulesFile` — filename of the **project-local** override, looked up in the current working directory at injection time. A non-empty file there is used as the rules (highest precedence). Write `@global-rules@` inside it to pull in the `rulesFile` text at that spot. Must end in `.md`. Empty = disabled. Default `"NUDGE.md"`. The old `overrideRulesFile` key is the same setting under a clearer name, so its value carries over.
+- `nudge.rulesFile` — path to a rules file (a leading `~` expands to the home directory), read at injection time. Takes precedence over `rulesFallback`, and supplies the text that `@global-rules@` expands to. Must end in `.md`. Default `""`.
+- `nudge.rulesFallback` — inline rules text, used when `overrideCWDRulesFile` and `rulesFile` are empty, missing, unreadable, or rejected for not ending in `.md`. With all layers empty, no injection happens. Default `""`.
 
 ## File layout
 
