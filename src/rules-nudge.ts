@@ -22,8 +22,8 @@
  * Rules text resolution (precedence order): `nudge.overrideRulesFile` (looked up
  * in the current working directory — a project-local override, read at
  * injection time) > `nudge.rulesFile` (fixed path) > `nudge.rulesFallback`
- * (inline text). When the override file is in effect, the status pill shows
- * `nudge: <filename>`.
+ * (inline text). The injection notice names the file the rules came from, and
+ * the status pill shows `nudge: <filename>` while an override is in effect.
  *
  * Config: `nudge` block in pi-context-plugin-config.json (everyNTurns,
  * runOnFirstMessage, overrideRulesFile, rulesFile, rulesFallback). The nudge is
@@ -60,6 +60,21 @@ interface ResolvedRules {
   source: RulesSource;
   /** The override filename, when source is "override" (else null). */
   fileName: string | null;
+}
+
+/**
+ * Display path for the resolved rules, shown in the injection notice. Home is
+ * collapsed back to `~` so a configured path reads as the user wrote it.
+ */
+function rulesSourceLabel(resolved: ResolvedRules, cwd: string, configuredRulesFile: string): string {
+  if (resolved.source === "override") return resolve(cwd, resolved.fileName ?? "");
+  if (resolved.source === "file") {
+    const home = homedir();
+    return configuredRulesFile.startsWith(home)
+      ? "~" + configuredRulesFile.slice(home.length)
+      : configuredRulesFile;
+  }
+  return "inline rulesFallback";
 }
 
 /**
@@ -249,7 +264,10 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
     );
     if (!resolved.rules) return;
 
-    notify(ctx, "Rules nudge: re-applied standing rules.");
+    notify(
+      ctx,
+      `Rules nudge: applied rules from ${rulesSourceLabel(resolved, ctx.cwd, settings.rulesFile)}.`,
+    );
     syncStatus(ctx);
 
     return {
