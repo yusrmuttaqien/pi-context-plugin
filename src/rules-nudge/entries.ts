@@ -6,7 +6,7 @@
  * it directly with pi absent. Keep it that way.
  */
 
-/** custom_message type of an injected rules message. */
+/** custom_message type of an injected rules message. Also the marker for the last nudge. */
 export const NUDGE_CUSTOM_TYPE = "rules-nudge";
 
 /**
@@ -22,8 +22,22 @@ export function isUserMessageEntry(e: any): boolean {
 }
 
 /**
+ * True for a stored assistant message entry. One such entry is one model turn:
+ * a request and the tool calls in its response share the entry, so parallel
+ * tool calls still count as one turn.
+ */
+export function isAssistantMessageEntry(e: any): boolean {
+  return e?.type === "message" && e.message?.role === "assistant";
+}
+
+/** True for an injected rules message, which marks the last nudge. */
+export function isNudgeMessageEntry(e: any): boolean {
+  return e?.type === "custom_message" && e.customType === NUDGE_CUSTOM_TYPE;
+}
+
+/**
  * The active, compaction-aware session entry list, or null when the API is
- * unavailable. The counter below reads this list.
+ * unavailable. Both counters below read this list, so they always agree.
  */
 export function contextEntries(ctx: { sessionManager?: unknown }): any[] | null {
   const entries = (ctx.sessionManager as any)?.buildContextEntries?.();
@@ -31,24 +45,43 @@ export function contextEntries(ctx: { sessionManager?: unknown }): any[] | null 
 }
 
 /**
+ * Model turns since the last injected rules message. The injected message is the
+ * marker, so injecting resets this count without any stored state.
+ *
+ * When no marker is on the branch (a new session, or a compaction that dropped
+ * it), the count runs over the retained range, so the nudge waits for another
+ * full N turns rather than firing on the first prompt after compaction.
+ */
+export function countModelTurnsSinceNudge(entries: any[]): number {
+  let last = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    if (isNudgeMessageEntry(entries[i])) {
+      last = i;
+      break;
+    }
+  }
+  let turns = 0;
+  for (let i = last + 1; i < entries.length; i++) {
+    if (isAssistantMessageEntry(entries[i])) turns++;
+  }
+  return turns;
+}
+
+/**
  * Return the CURRENT user turn number (1-based, compaction-aware), counting the
- * turn that is starting this run.
+ * turn that is starting this run. Used only for the first-message rule.
  *
  * Pi has not appended the running prompt when before_agent_start fires, so the
  * raw count of user entries on the branch is one short of the turn number: it is
- * 0 on the first prompt. Read as a turn number, that raw count moves the periodic
- * injection from turns N, 2N, ... to N+1, 2N+1, ... (turn 1 comes from `0 % N`
- * instead of from `runOnFirstMessage`), and `turns === 1` then fires on turn 2.
- * Verified against session files with `everyNTurns: 5`, which injected after user
- * turns 1, 2 and 6. `test/entries.test.ts` now pins this behaviour down.
+ * 0 on the first prompt, which is exactly what `countUserTurns([]) === 1` must
+ * select.
  *
  * The +1 is skipped when the tail of the branch is already a user message, which
  * is what a Pi build that appends the prompt before the hook would look like. The
  * one case that still reads one turn low is a prompt that follows an aborted run
  * with no assistant output, where the tail is the previous turn's user message.
  *
- * After compaction the count restarts from the retained range, so the cycle
- * continues from the reduced branch.
+ * After compaction the count restarts from the retained range.
  */
 export function countUserTurns(entries: any[]): number {
   const counted = entries.filter(isUserMessageEntry).length;

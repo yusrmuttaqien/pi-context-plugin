@@ -7,7 +7,7 @@
  * The config is namespaced by feature:
  *   {
  *     "autorename": { runAfterFirstTurn, refreshTurns, debug },
- *     "nudge": { everyNTurns, runOnFirstMessage, preamble, overrideRulesFile, rulesFallback, rulesFile }
+ *     "nudge": { everyNModelTurns, runOnFirstMessage, preamble, overrideRulesFile, rulesFallback, rulesFile }
  *   }
  *
  * loadSettings() and scaffoldSettings() transparently migrate the old flat
@@ -48,10 +48,13 @@ export interface AutorenameSettings {
 
 export interface NudgeSettings {
 	/**
-	 * Re-inject the rules at the start of every Nth user turn. Default: 10.
-	 * 0 (or a negative value) disables the periodic re-injection.
+	 * Re-inject the rules once N model turns (assistant responses) have run
+	 * since the last injected rules message. The count carries across user
+	 * turns, so one heavy prompt can schedule the next injection. Minimum 1, a
+	 * value below 1 falls back to the default. Use a large value to disable the
+	 * periodic re-injection. Default: 10.
 	 */
-	everyNTurns: number;
+	everyNModelTurns: number;
 	/**
 	 * Also inject the rules on the very first user message of the session.
 	 * Useful when the rules are not already in the system prompt (e.g. not
@@ -99,7 +102,7 @@ export const DEFAULT_SETTINGS: ContextPluginSettings = {
 		debug: false,
 	},
 	nudge: {
-		everyNTurns: 10,
+		everyNModelTurns: 10,
 		runOnFirstMessage: true,
 		preamble: DEFAULT_RULES_PREAMBLE,
 		overrideRulesFile: "",
@@ -159,9 +162,11 @@ function normalize(raw: Record<string, unknown>): ContextPluginSettings {
 			debug: coerceBoolean(autorenameRaw.debug, DEFAULT_SETTINGS.autorename.debug),
 		},
 		nudge: {
-			everyNTurns: coercePositiveInt(
-				nudgeRaw.everyNTurns,
-				DEFAULT_SETTINGS.nudge.everyNTurns,
+			// The old everyNTurns key counted user turns. The unit changed, so its
+			// value is not carried over: a stale config falls back to the default.
+			everyNModelTurns: coercePositiveInt(
+				nudgeRaw.everyNModelTurns,
+				DEFAULT_SETTINGS.nudge.everyNModelTurns,
 			),
 			runOnFirstMessage: coerceBoolean(
 				nudgeRaw.runOnFirstMessage,

@@ -3,22 +3,27 @@
  *
  * Rules stated in the leading system prompt fall out of the model's
  * attention as tool output accumulates over a long conversation. This
- * module re-states them at the start of the first user turn and/or at
- * the start of every Nth user turn:
+ * module re-states them at the start of the first user turn and once
+ * enough model requests have accumulated across the session:
  *
- * - `before_agent_start` fires once per run, after input handling. When
- *   the current user turn (compaction-aware) is the first turn (if
- *   `nudge.runOnFirstMessage` is on) or a multiple of N, the handler
- *   returns a hidden `custom_message` with the rules text. So with
- *   `everyNTurns: 5` the injections land on user turns 1, 5, 10, 15, ...
- *   Both are skipped while the nudge is paused for the session. The counting
- *   itself lives in entries.ts.
+ * - `before_agent_start` fires once per run, after input handling. The handler
+ *   returns a hidden `custom_message` with the rules text when the current user
+ *   turn is the first turn (if `nudge.runOnFirstMessage` is on) or when N or
+ *   more model turns have run since the last injected rules message; both
+ *   counters live in entries.ts. A model turn is one assistant response, so
+ *   parallel tool calls count once, and the count carries across user turns:
+ *   with `everyNModelTurns: 10` one heavy prompt that takes ten model requests
+ *   schedules the next injection on the following prompt. The injected rules
+ *   message is itself the marker, so the counter lives in the session file and
+ *   survives reload and resume. Both rules are skipped while the nudge is paused
+ *   for the session.
  * - The message rides in the SAME run as the user's real prompt: the
  *   model reads it as standing context and responds once, to the real
  *   prompt. It never gets its own response turn.
  * - `display: false` hides it from the TUI. The entry persists in the
- *   session file and participates in compaction like any other message;
- *   once compacted away, the next scheduled turn simply re-injects.
+ *   session file and participates in compaction like any other message.
+ *   When a compaction drops it, the count restarts over the retained range,
+ *   so the nudge stays quiet until another N model turns build up.
  *
  * Rules text resolution lives in rules.ts (precedence order:
  * `nudge.overrideRulesFile`, looked up in the current working directory, then
@@ -26,7 +31,7 @@
  * The injection notice names the file the rules came from, and the status pill
  * shows `nudge: <filename>` while an override is in effect.
  *
- * Config: `nudge` block in pi-context-plugin-config.json (everyNTurns,
+ * Config: `nudge` block in pi-context-plugin-config.json (everyNModelTurns,
  * runOnFirstMessage, overrideRulesFile, rulesFile, rulesFallback). The nudge is
  * active by default; `/nudge` pauses/resumes it per session (persisted via a
  * CustomEntry flag, mirroring the auto-rename toggle).
@@ -40,6 +45,7 @@ import {
   NUDGE_CUSTOM_TYPE,
   NUDGE_PAUSED_CUSTOM_TYPE,
   contextEntries,
+  countModelTurnsSinceNudge,
   countUserTurns,
   readNudgePausedFlag,
 } from "./entries.js";
@@ -121,13 +127,12 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
 
     const settings = loadSettings().nudge;
 
-    // Current turn number, including the prompt that started this run, so the
-    // two checks below select turns 1, N, 2N, 3N, ...
-    const turns = countUserTurns(entries);
-
-    const N = settings.everyNTurns;
-    const onFirstMessage = turns === 1 && settings.runOnFirstMessage;
-    const onSchedule = N >= 1 && turns % N === 0;
+    // First-message rule uses the user turn number, including the prompt that
+    // started this run. The periodic rule uses model turns accumulated since the
+    // last injected rules message, which is why it carries across user turns.
+    const onFirstMessage = countUserTurns(entries) === 1 && settings.runOnFirstMessage;
+    const modelTurns = countModelTurnsSinceNudge(entries);
+    const onSchedule = settings.everyNModelTurns >= 1 && modelTurns >= settings.everyNModelTurns;
     if (!onFirstMessage && !onSchedule) return;
 
     const resolved = resolveRules(

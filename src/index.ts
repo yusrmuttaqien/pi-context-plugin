@@ -10,8 +10,9 @@
  * - empty-session cleanup (src/open-session): removes empty sessions
  * - auto-rename (src/auto-rename): ghost-forced session naming via
  *   set_session_name tool + agent_before_settle injection/removal
- * - rules-nudge (src/rules-nudge): re-injects standing rules at the start
- *   of every Nth user turn (hidden custom_message, before_agent_start)
+ * - rules-nudge (src/rules-nudge): re-injects standing rules on the first
+ *   user turn and once N model turns run since the last injection (hidden
+ *   custom_message, before_agent_start)
  *
  * Usage:
  *   pi --extension ./src/index.ts

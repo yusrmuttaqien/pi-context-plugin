@@ -59,11 +59,14 @@ Best-effort: failures are silent.
 
 ### Rules nudge
 
-Standing rules stated in the leading system prompt fall out of the model's attention as tool output accumulates. This module re-states them at the start of the first user turn (if `nudge.runOnFirstMessage` is on) and at the start of every Nth user turn (`nudge.everyNTurns`).
+Standing rules stated in the leading system prompt fall out of the model's attention as tool output accumulates. This module re-states them at the start of the first user turn (if `nudge.runOnFirstMessage` is on) and once N model turns have accumulated since the last injection (`nudge.everyNModelTurns`).
 
-- On `before_agent_start` — once per run, after input handling, and only for real user turns (runs started by custom messages are skipped) — the handler returns a hidden `custom_message` with the rules text when the current user turn (compaction-aware, 1-based, counting the prompt that started the run) is the first turn or a multiple of N. Pi has not appended that prompt when the hook fires, so the stored user-message count is one short of the turn number and the module adds it back: an injected turn lands on 1, N, 2N, 3N, ...
+The unit is the **model turn**, which is one assistant response. A user prompt runs many model turns, and parallel tool calls inside one response count as one turn. So the counter measures how far the conversation has actually run, not how many times you pressed enter, and it carries across user prompts: a heavy prompt that takes ten model requests schedules the next injection on the following prompt.
+
+- On `before_agent_start` — once per run, after input handling, and only for real user turns (runs started by custom messages are skipped) — the handler returns a hidden `custom_message` with the rules text when the current user turn is the first turn, or when `everyNModelTurns` or more assistant messages sit on the compaction-aware branch after the last injected rules message. The injected message is itself the marker, so injecting resets the count with no stored state, and the count survives `/reload`, a restart, and `pi --resume`. A compaction that drops the marker restarts the count over the retained range, so the nudge waits for another full N turns instead of firing right after compaction.
+- Every injection notifies which file supplied the rules, so a project override or an accidental fall back to `rulesFallback` is visible from the chat.
 - The message rides in the **same run** as the user's real prompt: the model reads it as standing context and responds once, to the real prompt. It never gets its own response turn.
-- `display: false` hides it from the TUI. The entry persists in the session file and participates in compaction like any other message; once compacted away, the next scheduled turn simply re-injects.
+- `display: false` hides it from the TUI. The entry persists in the session file and participates in compaction like any other message. A compaction that drops it restarts the count over the retained range, so the nudge waits for another full N model turns.
 
 **Rules text resolution** (precedence order):
 
@@ -116,7 +119,7 @@ The actual file removal happens in the post-switch `withSession` callback, after
     "debug": false
   },
   "nudge": {
-    "everyNTurns": 10,
+    "everyNModelTurns": 10,
     "runOnFirstMessage": true,
     "preamble": "[Automatic reminder — no reply needed; just apply these standing rules to the current task.]",
     "overrideRulesFile": "",
@@ -134,7 +137,7 @@ The actual file removal happens in the post-switch `withSession` callback, after
 
 ### `nudge`
 
-- `nudge.everyNTurns` — re-inject the rules at the start of every Nth user turn, counting from 1 on the first prompt of the session (turns counted from the compaction-aware branch, so the cycle continues across compactions). With `runOnFirstMessage: true` and `everyNTurns: 10`, injections land on turns 1, 10, 20, 30, ... `0` (or negative) disables the periodic re-injection. Default `10`.
+- `nudge.everyNModelTurns` — re-inject the rules once N model turns (assistant responses) have run since the last injected rules message. The count is read from the compaction-aware branch, so it survives reloads and resumes, and one heavy prompt can schedule the next injection by itself. Minimum `1`, a lower value falls back to the default; use a large value to disable the periodic re-injection. Default `10`. The old `everyNTurns` key counted user turns; its value is not carried over, because the unit changed.
 - `nudge.runOnFirstMessage` — also inject the rules on the very first user message of the session. Useful when the rules aren't already in the system prompt. Default `true`.
 - `nudge.preamble` — text prepended to the rules in the injected message. Default is the built-in reminder preamble (`[Automatic reminder — no reply needed; ...]`); set `""` to send the rules bare.
 - `nudge.overrideRulesFile` — a **project-local** override: if a file with this name exists in the current working directory and is non-empty, it is used as the rules (highest precedence). Looked up at injection time. Empty = disabled. Default `""`.
@@ -151,7 +154,7 @@ pi-context-plugin/
 │   ├── provider-call.ts  # shared wire helpers: wireApi / modelKey / requestHeaders / cached-token extraction
 │   ├── rules-nudge/      # periodic re-injection of standing rules (before_agent_start)
 │   │   ├── index.ts      #   the hook, the /nudge command, the status pill
-│   │   ├── entries.ts    #   session-entry counting (user-turn numbering, pause flag). No plugin imports, so it is testable
+│   │   ├── entries.ts    #   session-entry counting (model turns since the last injection). No plugin imports, so it is testable
 │   │   └── rules.ts      #   rules text resolution and the source label shown in the notice. No plugin imports
 │   ├── open-session/     # /open-session + /close-session: session launcher (new here / new in dir / open existing / delete+new / close)
 │   │   ├── index.ts      #   re-exports the commands + empty-session cleanup
@@ -163,7 +166,7 @@ pi-context-plugin/
 │   ├── settings.ts       # config: autorename + nudge namespaces, migration, scaffolding
 │   └── status.ts         # footer status pills (themed setStatus) + guarded notify
 ├── test/                 # node --test suites for the leaf modules above
-│   ├── entries.test.ts   #   user-turn numbering, pause flag
+│   ├── entries.test.ts   #   model-turn counting, user-turn numbering, pause flag
 │   └── rules.test.ts     #   resolution precedence, ~ expansion, source labels
 ├── package.json
 └── README.md

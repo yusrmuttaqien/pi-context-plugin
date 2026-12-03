@@ -4,15 +4,26 @@
  * Run with `npm test`. The module under test imports nothing of its own, so
  * these run with plain Node and pi absent. The entry shapes below match what pi
  * writes to session files: `type: "message"` with `message.role`, and
- * `type: "custom"` / `type: "custom_message"` with `customType`.
+ * `type: "custom_message"` with `customType`.
  */
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { countUserTurns, readNudgePausedFlag } from "../src/rules-nudge/entries.ts";
+import {
+  countModelTurnsSinceNudge,
+  countUserTurns,
+  readNudgePausedFlag,
+} from "../src/rules-nudge/entries.ts";
 
 const user = () => ({ type: "message", message: { role: "user" } });
 const assistant = () => ({ type: "message", message: { role: "assistant" } });
+const toolResult = () => ({ type: "message", message: { role: "toolResult" } });
+const nudge = () => ({
+  type: "custom_message",
+  customType: "rules-nudge",
+  content: "rules",
+  display: false,
+});
 const otherCustomMessage = () => ({
   type: "custom_message",
   customType: "mnemon",
@@ -23,6 +34,27 @@ const paused = (value: boolean) => ({
   type: "custom",
   customType: "rules-nudge-paused",
   data: { paused: value },
+});
+
+test("countModelTurnsSinceNudge counts assistant entries with no marker", () => {
+  assert.equal(countModelTurnsSinceNudge([]), 0);
+  assert.equal(countModelTurnsSinceNudge([user(), assistant(), assistant()]), 2);
+});
+
+test("countModelTurnsSinceNudge ignores anything that is not an assistant response", () => {
+  const entries = [user(), assistant(), toolResult(), toolResult(), otherCustomMessage(), paused(false)];
+  assert.equal(countModelTurnsSinceNudge(entries), 1);
+});
+
+test("an injected rules message resets the count", () => {
+  const entries = [assistant(), assistant(), nudge(), assistant()];
+  assert.equal(countModelTurnsSinceNudge(entries), 1);
+  assert.equal(countModelTurnsSinceNudge([assistant(), nudge()]), 0);
+});
+
+test("the most recent rules message wins as the marker", () => {
+  const entries = [assistant(), nudge(), assistant(), nudge(), assistant(), assistant()];
+  assert.equal(countModelTurnsSinceNudge(entries), 2);
 });
 
 test("countUserTurns numbers the run that is starting", () => {
@@ -36,11 +68,6 @@ test("countUserTurns skips the +1 when the prompt is already stored", () => {
   // A branch ending in a user message is what a Pi build that appends the
   // prompt before the hook looks like, and also an aborted run with no output.
   assert.equal(countUserTurns([user(), assistant(), user()]), 2);
-});
-
-test("countUserTurns ignores anything that is not a user message", () => {
-  const entries = [user(), assistant(), assistant(), otherCustomMessage(), paused(false)];
-  assert.equal(countUserTurns(entries), 2);
 });
 
 test("readNudgePausedFlag reads the latest pause flag, defaulting to active", () => {
