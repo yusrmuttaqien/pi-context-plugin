@@ -98,14 +98,17 @@ Every occurrence is replaced, and the spliced text is never scanned again, so wr
 If every layer is empty, no injection happens.
 
 - **`/nudge`** toggles the feature per session (`on` / `off` / `status`; no argument flips). The nudge is **active by default**. State is stored as a per-session custom entry (survives restarts and session switches, never sent to the LLM).
-- **`/nudge status`** reports what is in force right now, one line per call:
+- **`/nudge status`** shows the state in force as a report above the editor:
 
   ```
-  Rules nudge: active. Rules from GLOBAL_RULES.md, every 10 model turns.
+  Rules nudge: active. Rules from GLOBAL_RULES.md.
+  Next injection: in 7 model turns.
   No NUDGE.md here. Create one to override this directory (@global-rules@ inside keeps the global rules).
   ```
 
-  With an override in effect, the first line names both files and the second line is gone. Paused prints one line and skips the rest. An ignored config value adds a warning line.
+  The report is a widget, not a notification. A notification holds one line, and the newest call replaces the line before it, so a report sent that way loses its first line. If the widget surface is missing, only the state line is sent as a notification.
+
+  With an override in effect, the first line names both files and the hint line is gone. Paused prints two lines and drops the rest. An ignored config value adds a `Warning:` line. `Next injection: on the first message.` shows while a session has not injected yet and `runOnFirstMessage` is on. `Next injection: now.` shows when the model-turn count has already reached `everyNModelTurns`. The report is removed at session start and after any `/nudge` toggle, so a line that is no longer true never stays on screen.
 
 ### `/open-session` — session launcher
 
@@ -195,11 +198,12 @@ pi-context-plugin/
 │   ├── settings/         # config: autorename + nudge namespaces
 │   │   ├── index.ts      #   the config file: path, load, scaffold (reads pi's agent dir)
 │   │   └── normalize.ts  #   value rules, defaults, key migrations. No imports, so it is testable
-│   └── status.ts         # footer status pills (themed setStatus) + guarded notify
+│   └── status.ts         # footer status pills (themed setStatus), guarded report surface, guarded notify
 ├── test/                 # node --test suites for the leaf modules above
 │   ├── entries.test.ts   #   model-turn counting, user-turn numbering, first-injection check, pause flag
 │   ├── rules.test.ts     #   resolution precedence, ~ expansion, the splice, .md rejection, notice strings
-│   └── settings.test.ts  #   defaults, old-key migration, wrong-type fallback
+│   ├── settings.test.ts  #   defaults, old-key migration, wrong-type fallback
+│   └── status.test.ts    #   report surface: writes all lines, falls back when absent
 ├── package.json
 └── README.md
 ```
@@ -212,4 +216,4 @@ npm test
 
 `npm test` runs `node --test "test/*.test.ts"`. No dependencies and no build step: Node runs the TypeScript sources directly through its own type stripping, so use Node 22.18 or newer.
 
-This is why `src/rules-nudge/entries.ts`, `src/rules-nudge/rules.ts`, and `src/settings/normalize.ts` import nothing of their own. Keep them free of plugin imports and they stay testable. Pi loads the extension through Bun, which resolves the `.js` import specifiers to their `.ts` files, and the tests run the same sources through Node. Neither path needs a build step.
+This is why `src/rules-nudge/entries.ts`, `src/rules-nudge/rules.ts`, and `src/settings/normalize.ts` import nothing of their own. `src/status.ts` follows the same rule in a weaker form: its only pi import is `import type`, which Node erases, so it is testable too. Keep these files free of runtime plugin imports and they stay testable. Pi loads the extension through Bun, which resolves the `.js` import specifiers to their `.ts` files, and the tests run the same sources through Node. Neither path needs a build step.

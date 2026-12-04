@@ -25,6 +25,7 @@ export type UICtx = {
 		readonly theme?: Theme;
 		setStatus: (key: string, text: string | undefined) => void;
 		notify?: (message: string, type?: "info" | "warning" | "error") => void;
+		setWidget?: (key: string, lines: string[] | undefined) => void;
 	};
 	/** Current working directory (used to look up project-local override files). */
 	cwd: string;
@@ -49,6 +50,31 @@ export function setPill(ctx: UICtx, key: string, tone: PillTone, text: string): 
 export function clearPill(ctx: UICtx, key: string): void {
 	try {
 		ctx.ui.setStatus(key, undefined);
+	} catch {
+		// decoration only
+	}
+}
+
+/**
+ * Show a multi-line report above the editor. A notification holds one line, and
+ * the newest call replaces the line before it, so a report with several parts
+ * cannot be sent as several notifications. Returns false when the surface is
+ * unavailable, so the caller can fall back to a single notification.
+ */
+export function showReport(ctx: UICtx, key: string, lines: string[]): boolean {
+	try {
+		if (!ctx.ui.setWidget || !lines.length) return false;
+		ctx.ui.setWidget(key, lines);
+		return true;
+	} catch {
+		return false;
+	}
+}
+
+/** Remove the report shown under `key`. */
+export function clearReport(ctx: UICtx, key: string): void {
+	try {
+		ctx.ui.setWidget?.(key, undefined);
 	} catch {
 		// decoration only
 	}

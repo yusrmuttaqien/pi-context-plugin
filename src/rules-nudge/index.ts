@@ -37,10 +37,13 @@
  * The pill is refreshed at the start of every real user turn, so a file created
  * during the session shows without waiting for an injection.
  *
- * `/nudge status` reports the state in force: whether it runs, which files
- * supply the rules, how often, and which file to create to override this
- * directory. That hint lives there permanently, so the injection notice only
- * needs to carry it once.
+ * `/nudge status` reports the state in force as a widget above the editor:
+ * whether it runs, which files supply the rules, when the next injection comes,
+ * and which file to create to override this directory. That hint lives there
+ * permanently, so the injection notice only needs to carry it once. A
+ * notification is not used for the report, because a notification holds one
+ * line and the newest call replaces the line before it. If the widget surface
+ * is missing, the state line alone is sent as a notification.
  *
  * Config: `nudge` block in pi-context-plugin-config.json (everyNModelTurns,
  * runOnFirstMessage, overrideCWDRulesFile, rulesFile, rulesFallback). The nudge is
@@ -49,9 +52,16 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { loadSettings } from "../settings";
+import { loadSettings, type NudgeSettings } from "../settings";
 import { buildRulesReminder } from "../prompts.js";
-import { clearPill, notify, setPill, type UICtx } from "../status.js";
+import {
+  clearPill,
+  clearReport,
+  notify,
+  setPill,
+  showReport,
+  type UICtx,
+} from "../status.js";
 import {
   NUDGE_CUSTOM_TYPE,
   NUDGE_PAUSED_CUSTOM_TYPE,
@@ -71,6 +81,10 @@ import {
 } from "./rules.js";
 
 export function registerRulesNudge(pi: ExtensionAPI): void {
+  // One key for the footer pill and the report above the editor. Pi keeps
+  // separate namespaces for each surface.
+  const STATUS_KEY = "nudge";
+
   // Per-session pause flag. Active by default; restored from the persisted
   // CustomEntry in session_start (below).
   const state = { paused: false };
@@ -79,15 +93,15 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
   // override filename when one is in effect, else cleared.
   const syncStatus = (ctx: UICtx) => {
     if (state.paused) {
-      setPill(ctx, "nudge", "off", "nudge: off");
+      setPill(ctx, STATUS_KEY, "off", "nudge: off");
       return;
     }
     const overrideFile = findOverrideRulesFile(
       loadSettings().nudge.overrideCWDRulesFile,
       ctx.cwd,
     );
-    if (overrideFile) setPill(ctx, "nudge", "busy", `nudge: ${overrideFile}`);
-    else clearPill(ctx, "nudge");
+    if (overrideFile) setPill(ctx, STATUS_KEY, "busy", `nudge: ${overrideFile}`);
+    else clearPill(ctx, STATUS_KEY);
   };
 
   // Toggle (or set) the per-session pause flag. Persists via appendEntry so it
@@ -98,44 +112,68 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
     return next;
   };
 
-  // Report the state in force right now: whether it runs, which files supply
-  // the rules, how often, and how to override this directory. One notify call
-  // holds one line, so each line is its own call.
+  // The countdown the report shows, from the same counters that schedule the
+  // injection. Once the count reaches the limit, the next real prompt injects,
+  // so the report says `Next injection: now.` instead of a negative wait.
+  const nextInjectionLine = (entries: any[], settings: NudgeSettings): string => {
+    if (
+      settings.runOnFirstMessage &&
+      countNudgeMessages(entries) === 0 &&
+      countUserTurns(entries) <= 1
+    ) {
+      return "Next injection: on the first message.";
+    }
+    const remaining = settings.everyNModelTurns - countModelTurnsSinceNudge(entries);
+    if (remaining <= 0) return "Next injection: now.";
+    return `Next injection: in ${remaining} model turns.`;
+  };
+
+  // Report the state in force: whether it runs, which files supply the rules,
+  // when the next injection comes, and how to override this directory. A
+  // notification holds one line and the newest call replaces the one before it,
+  // so the report goes to the widget above the editor, where each line keeps
+  // its place. When that surface is missing, the first line alone is sent as a
+  // notification, because that is the part that must not be lost.
   const reportStatus = (ctx: UICtx): void => {
+    const lines: string[] = [];
     if (state.paused) {
-      notify(ctx, "Rules nudge: paused. Nothing is injected in this session.", "info");
-      return;
+      lines.push("Rules nudge: paused.", "Nothing is injected in this session.");
+    } else {
+      const settings = loadSettings().nudge;
+      const resolved = resolveRules(
+        settings.overrideCWDRulesFile,
+        settings.rulesFile,
+        settings.rulesFallback,
+        ctx.cwd,
+      );
+      const sources = rulesSources(resolved);
+      const from = sources.length ? sources.join(" + ") : "nothing (no rules configured)";
+      lines.push(`Rules nudge: active. Rules from ${from}.`);
+
+      const entries = contextEntries(ctx);
+      if (entries) lines.push(nextInjectionLine(entries, settings));
+
+      const warnings = rulesWarnings(resolved);
+      if (warnings) lines.push(`Warning: ${warnings}`);
+
+      // The override hint lives here permanently, so the injection notice only
+      // needs to carry it once.
+      if (!resolved.usedOverride) {
+        lines.push(
+          settings.overrideCWDRulesFile
+            ? `No ${settings.overrideCWDRulesFile} here. Create one to override this directory (${GLOBAL_RULES_PLACEHOLDER} inside keeps the global rules).`
+            : "Project override is off (nudge.overrideCWDRulesFile is empty).",
+        );
+      }
     }
 
-    const settings = loadSettings().nudge;
-    const resolved = resolveRules(
-      settings.overrideCWDRulesFile,
-      settings.rulesFile,
-      settings.rulesFallback,
-      ctx.cwd,
-    );
-    const sources = rulesSources(resolved);
-    const from = sources.length ? sources.join(" + ") : "nothing (no rules configured)";
-    notify(
-      ctx,
-      `Rules nudge: active. Rules from ${from}, every ${settings.everyNModelTurns} model turns.`,
-      "info",
-    );
-
-    const warnings = rulesWarnings(resolved);
-    if (warnings) notify(ctx, `Rules nudge: ${warnings}`, "warning");
-
-    // The override hint lives here permanently, so the injection notice only
-    // needs to carry it once.
-    if (resolved.usedOverride) return;
-    const hint = settings.overrideCWDRulesFile
-      ? `No ${settings.overrideCWDRulesFile} here. Create one to override this directory (${GLOBAL_RULES_PLACEHOLDER} inside keeps the global rules).`
-      : "Project override is off (nudge.overrideCWDRulesFile is empty).";
-    notify(ctx, hint, "info");
+    if (!showReport(ctx, STATUS_KEY, lines)) notify(ctx, lines[0], "info");
   };
 
   // Restore the persisted pause flag for this session (survives reload/switch).
   pi.on("session_start", (_event, ctx) => {
+    // A new session starts with no report on screen.
+    clearReport(ctx, STATUS_KEY);
     state.paused = readNudgePausedFlag(ctx.sessionManager);
     syncStatus(ctx);
   });
@@ -143,8 +181,8 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
   // Per-session rules-nudge toggle. No arg = toggle; on/off/status = explicit.
   pi.registerCommand("nudge", {
     description:
-      "Toggle rules nudge for this session (on/off/status). Pausing stops " +
-      "periodic rule re-injection.",
+      "Toggle rules nudge for this session. on/off pause or resume, status " +
+      "shows the active rules file and the next injection.",
     handler: async (args, ctx) => {
       const arg = (args ?? "").trim().toLowerCase();
       let next: boolean;
@@ -158,6 +196,9 @@ export function registerRulesNudge(pi: ExtensionAPI): void {
       }
       setNudgePaused(next);
       syncStatus(ctx);
+      // A report from before the toggle would now be wrong, and it is cheaper
+      // to remove it than to guess whether the user wanted it open.
+      clearReport(ctx, STATUS_KEY);
       notify(
         ctx,
         next ? "Rules nudge paused." : "Rules nudge resumed.",
