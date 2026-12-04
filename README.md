@@ -176,7 +176,7 @@ pi-context-plugin/
 │   ├── rules-nudge/      # periodic re-injection of standing rules (before_agent_start)
 │   │   ├── index.ts      #   the hook, the /nudge command, the status pill
 │   │   ├── entries.ts    #   session-entry counting (model turns since the last injection). No plugin imports, so it is testable
-│   │   └── rules.ts      #   rules text resolution and the source label shown in the notice. No plugin imports
+│   │   └── rules.ts      #   rules text resolution, the @global-rules@ splice, and the notice text. No plugin imports
 │   ├── open-session/     # /open-session + /close-session: session launcher (new here / new in dir / open existing / delete+new / close)
 │   │   ├── index.ts      #   re-exports the commands + empty-session cleanup
 │   │   ├── command.ts    #   /open-session + /close-session commands + session_shutdown cleanup
@@ -187,8 +187,8 @@ pi-context-plugin/
 │   ├── settings.ts       # config: autorename + nudge namespaces, migration, scaffolding
 │   └── status.ts         # footer status pills (themed setStatus) + guarded notify
 ├── test/                 # node --test suites for the leaf modules above
-│   ├── entries.test.ts   #   model-turn counting, user-turn numbering, pause flag
-│   └── rules.test.ts     #   resolution precedence, ~ expansion, source labels
+│   ├── entries.test.ts   #   model-turn counting, user-turn numbering, first-injection check, pause flag
+│   └── rules.test.ts     #   resolution precedence, ~ expansion, the splice, .md rejection, notice strings
 ├── package.json
 └── README.md
 ```

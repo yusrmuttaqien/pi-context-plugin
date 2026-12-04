@@ -137,6 +137,20 @@ test("a placeholder with no global rules leaves nothing and says so", () => {
   assert.match(resolved.warnings.join(" "), /no global rules to splice/);
 });
 
+test("a rulesFile that starts with ~ resolves against the home directory", () => {
+  const home = dir("tilde-home");
+  write("tilde-home/GLOBAL_RULES.md", "tilde rules");
+  const realHome = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const resolved = resolveRules("", "~/GLOBAL_RULES.md", "", dir("tilde-proj"));
+    assert.equal(resolved.rules, "tilde rules");
+    assert.equal(resolved.baseLabel, "GLOBAL_RULES.md");
+  } finally {
+    process.env.HOME = realHome;
+  }
+});
+
 test("a rules path that does not end in .md is ignored and reported", () => {
   const cwd = dir("badsuffix");
   const resolved = resolveRules("", join(cwd, "GLOBAL_RULES.txt"), "inline rules", cwd);
