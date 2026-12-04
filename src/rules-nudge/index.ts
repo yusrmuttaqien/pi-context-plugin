@@ -49,7 +49,7 @@
  */
 
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { loadSettings } from "../settings.js";
+import { loadSettings } from "../settings";
 import { buildRulesReminder } from "../prompts.js";
 import { clearPill, notify, setPill, type UICtx } from "../status.js";
 import {

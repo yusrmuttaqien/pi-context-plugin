@@ -19,7 +19,7 @@ import { buildSessionContext, convertToLlm } from "@earendil-works/pi-coding-age
 import { completeSimple, type Context, type Message } from "@earendil-works/pi-ai/compat";
 import { writeFileSync } from "node:fs";
 import { buildRenameInstruction } from "./prompts.js";
-import { loadSettings, type ContextPluginSettings } from "./settings.js";
+import { loadSettings, type ContextPluginSettings } from "./settings";
 import { setPill, clearPill, notify, type UICtx } from "./status.js";
 import { wireApi, modelKey, requestHeaders, extractCachedTokens, type ResolvedAuth } from "./provider-call.js";
 

@@ -192,11 +192,14 @@ pi-context-plugin/
 │   │   ├── scan.ts       #   session scanning, grouping, date formatting, last-reply preview + label
 │   │   └── ui.ts         #   GroupedList, Panel, WithHeader
 │   ├── prompts.ts        # prompt builders (rename instruction + rules reminder preamble)
-│   ├── settings.ts       # config: autorename + nudge namespaces, migration, scaffolding
+│   ├── settings/         # config: autorename + nudge namespaces
+│   │   ├── index.ts      #   the config file: path, load, scaffold (reads pi's agent dir)
+│   │   └── normalize.ts  #   value rules, defaults, key migrations. No imports, so it is testable
 │   └── status.ts         # footer status pills (themed setStatus) + guarded notify
 ├── test/                 # node --test suites for the leaf modules above
 │   ├── entries.test.ts   #   model-turn counting, user-turn numbering, first-injection check, pause flag
-│   └── rules.test.ts     #   resolution precedence, ~ expansion, the splice, .md rejection, notice strings
+│   ├── rules.test.ts     #   resolution precedence, ~ expansion, the splice, .md rejection, notice strings
+│   └── settings.test.ts  #   defaults, old-key migration, wrong-type fallback
 ├── package.json
 └── README.md
 ```
@@ -209,4 +212,4 @@ npm test
 
 `npm test` runs `node --test "test/*.test.ts"`. No dependencies and no build step: Node runs the TypeScript sources directly through its own type stripping, so use Node 22.18 or newer.
 
-This is why `src/rules-nudge/entries.ts` and `src/rules-nudge/rules.ts` import nothing of their own. Keep them free of plugin imports and they stay testable. Pi loads the extension through Bun, which resolves the `.js` import specifiers to their `.ts` files, and the tests run the same sources through Node. Neither path needs a build step.
+This is why `src/rules-nudge/entries.ts`, `src/rules-nudge/rules.ts`, and `src/settings/normalize.ts` import nothing of their own. Keep them free of plugin imports and they stay testable. Pi loads the extension through Bun, which resolves the `.js` import specifiers to their `.ts` files, and the tests run the same sources through Node. Neither path needs a build step.
