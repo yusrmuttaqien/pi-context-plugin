@@ -172,22 +172,34 @@ export function resolveRules(
 }
 
 /**
- * The one-line report shown as the injection notice. It names each file that
- * supplied text, by basename, in the order the text appears. It ends with any
- * ignored config values.
+ * The files that supplied the injected text, by name, in the order the text
+ * appears. Empty when nothing was resolved. The notice and `/nudge status` both
+ * read this, so they can never disagree about what is in force.
  */
-export function rulesNotice(resolved: ResolvedRules): string {
+export function rulesSources(resolved: ResolvedRules): string[] {
   const sources: string[] = [];
   if (resolved.usedOverride && resolved.overrideName) sources.push(resolved.overrideName);
   if ((resolved.splicedBase || resolved.usedBaseDirectly) && resolved.baseLabel) {
     sources.push(resolved.baseLabel);
   }
+  return sources;
+}
 
-  let text = resolved.rules
-    ? `applied rules from ${sources.join(" + ")}.`
+/** The ignored config values as one display sentence. Empty string when none. */
+export function rulesWarnings(resolved: ResolvedRules): string {
+  if (!resolved.warnings.length) return "";
+  return resolved.warnings.map((w) => w[0].toUpperCase() + w.slice(1)).join(". ") + ".";
+}
+
+/**
+ * The one-line report shown as the injection notice. It names each file that
+ * supplied text, by basename, in the order the text appears. It ends with any
+ * ignored config values.
+ */
+export function rulesNotice(resolved: ResolvedRules): string {
+  const warnings = rulesWarnings(resolved);
+  const text = resolved.rules
+    ? `applied rules from ${rulesSources(resolved).join(" + ")}.`
     : "nothing injected.";
-  if (resolved.warnings.length) {
-    text += ` ${resolved.warnings.map((w) => w[0].toUpperCase() + w.slice(1)).join(". ")}.`;
-  }
-  return text;
+  return warnings ? `${text} ${warnings}` : text;
 }

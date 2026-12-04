@@ -15,6 +15,8 @@ import {
   GLOBAL_RULES_PLACEHOLDER,
   resolveRules,
   rulesNotice,
+  rulesSources,
+  rulesWarnings,
 } from "../src/rules-nudge/rules.ts";
 
 const tmp = mkdtempSync(join(tmpdir(), "rules-nudge-test-"));
@@ -172,6 +174,24 @@ test("an override name that does not end in .md is ignored and reported", () => 
     resolved.warnings.join(" "),
     /ignored nudge\.overrideCWDRulesFile: must end in \.md/,
   );
+});
+
+test("rulesSources lists each file once, in the order the notice shows it", () => {
+  const baseOnly = bare("sources-a");
+  const clean = resolveRules("", baseOnly.rulesFile, "", baseOnly.cwd);
+  assert.deepEqual(rulesSources(clean), ["GLOBAL_RULES.md"]);
+  assert.equal(rulesWarnings(clean), "");
+
+  const { cwd, rulesFile } = bare("sources-b");
+  write("sources-b/NUDGE.md", `project rules\n${GLOBAL_RULES_PLACEHOLDER}`);
+  const spliced = resolveRules("NUDGE.md", rulesFile, "", cwd);
+  assert.deepEqual(rulesSources(spliced), ["NUDGE.md", "GLOBAL_RULES.md"]);
+
+  const empty = resolveRules("", "", "", dir("sources-c"));
+  assert.deepEqual(rulesSources(empty), []);
+
+  const ignored = resolveRules("", `${tmp}/sources-a/rules.txt`, "inline rules", baseOnly.cwd);
+  assert.equal(rulesWarnings(ignored), "Ignored nudge.rulesFile: must end in .md.");
 });
 
 test("with nothing usable configured, nothing is resolved", () => {

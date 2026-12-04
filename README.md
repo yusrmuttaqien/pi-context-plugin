@@ -98,6 +98,14 @@ Every occurrence is replaced, and the spliced text is never scanned again, so wr
 If every layer is empty, no injection happens.
 
 - **`/nudge`** toggles the feature per session (`on` / `off` / `status`; no argument flips). The nudge is **active by default**. State is stored as a per-session custom entry (survives restarts and session switches, never sent to the LLM).
+- **`/nudge status`** reports what is in force right now, one line per call:
+
+  ```
+  Rules nudge: active. Rules from GLOBAL_RULES.md, every 10 model turns.
+  No NUDGE.md here. Create one to override this directory (@global-rules@ inside keeps the global rules).
+  ```
+
+  With an override in effect, the first line names both files and the second line is gone. Paused prints one line and skips the rest. An ignored config value adds a warning line.
 
 ### `/open-session` — session launcher
 
@@ -174,7 +182,7 @@ pi-context-plugin/
 │   ├── auto-rename.ts    # session auto-rename: out-of-band retitle + /auto-rename + per-session state
 │   ├── provider-call.ts  # shared wire helpers: wireApi / modelKey / requestHeaders / cached-token extraction
 │   ├── rules-nudge/      # periodic re-injection of standing rules (before_agent_start)
-│   │   ├── index.ts      #   the hook, the /nudge command, the status pill
+│   │   ├── index.ts      #   the hook, the /nudge command, the status pill, the /nudge status report
 │   │   ├── entries.ts    #   session-entry counting (model turns since the last injection). No plugin imports, so it is testable
 │   │   └── rules.ts      #   rules text resolution, the @global-rules@ splice, and the notice text. No plugin imports
 │   ├── open-session/     # /open-session + /close-session: session launcher (new here / new in dir / open existing / delete+new / close)
