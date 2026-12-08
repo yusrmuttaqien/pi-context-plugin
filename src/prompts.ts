@@ -28,21 +28,23 @@ export function buildRulesReminder(rules: string, preamble: string): string {
  * (it is the captured request's prefix), so only this instruction is new input — a
  * prefix-cache hit. The model has no tool to call here, so it is told to answer with
  * ONLY the name, on one line; the leading line frames it as an automated directive so
- * the model does not treat it as a user message to reply to. It enforces a
- * "context: latest action" name format and, when a name already exists, hands it to
- * the model to refine rather than invent from scratch.
+ * the model does not treat it as a user message to reply to. It asks for one plain
+ * umbrella title, a noun phrase with no colon and no label, and when a name already
+ * exists it hands that name to the model to keep or rewrite rather than invent from
+ * scratch.
  */
 export function buildRenameInstruction(currentName: string | undefined): string {
 	const current = currentName
-		? `Current name: "${currentName}". If it still fits the current work, keep that same name; otherwise refine it to the current state.\n`
+		? `Current name: "${currentName}". This is the previous title. Keep it when it still covers the work, rewrite it when the work has moved. Drop any label in front of it and keep the rest.\n`
 		: "";
 
 	return (
 		`[Session auto-naming — automated system directive, not a user request. Do not reply to it as if it were a user message.]\n` +
 		`Update the session name to reflect the current work.\n` +
-		`Use the format "context: latest action": the overall topic, then what is being worked on right now. If the topic has shifted, use the new topic, not the original.\n` +
+		`Write the name as one plain title, a noun phrase with no colon and no label in front of it. The title names the work as a whole, the umbrella that covers every task in this conversation. When the conversation moves to a new task, rewrite the title to cover the new work.\n` +
+		`Keep the whole title under 80 characters. Put a real topic in the title, never the word "context".\n` +
 		`${current}` +
 		`Reason briefly, then reply with ONLY this JSON object — no prose, no code fence, nothing after it:\n` +
-		`{"name": "<the new name, 5-10 words, no quotes>"}`
+		`{"name": "<the new title, no quotes, no label prefix>"}`
 	);
 }

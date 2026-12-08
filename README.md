@@ -24,7 +24,7 @@ Configuration lives in `~/.pi/agent/pi-context-plugin-config.json` (override wit
 
 Three features:
 
-1. **Auto-rename** — after the first settled turn (and optionally on a schedule), generates a session title in `context: latest action` format and sets it via `pi.setSessionName`. The rename is an out-of-band model call that reuses the live context as a prefix-cache hit, so it's cheap on a local server. Toggle per session with `/auto-rename`.
+1. **Auto-rename** — after the first settled turn (and optionally on a schedule), generates a plain umbrella title for the session, one noun phrase with no colon and no label, and sets it via `pi.setSessionName`. The rename is an out-of-band model call that reuses the live context as a prefix-cache hit, so it's cheap on a local server. Toggle per session with `/auto-rename`.
 2. **Rules nudge** — re-injects your standing rules at the start of the first user turn and every Nth turn, so long conversations don't drift from rules stated in the leading system prompt. Active by default; toggle per session with `/nudge`.
 3. **Session launcher** — `/open-session` starts a new session (here or in a directory you type), opens an existing session, or deletes the current session and starts fresh. `/close-session` closes pi, deleting the current session first if it has a conversation.
 
@@ -32,7 +32,7 @@ Three features:
 
 Pi's session handling leaves a few gaps this plugin fills:
 
-- **Sessions are nameless.** Pi gives sessions auto-generated filenames. Auto-rename gives every session a `context: latest action` title that tracks the conversation as it moves to new topics.
+- **Sessions are nameless.** Pi gives sessions auto-generated filenames. Auto-rename gives every session an umbrella title, one noun phrase, and rewrites it as the conversation moves to new work.
 - **No single session manager.** There's no one command to start a session in a chosen directory, switch to an existing one, or delete the current one. `/open-session` is that unified launcher, and `/close-session` closes pi (optionally deleting the session first).
 - **Rules fall out of attention.** Rules stated in the leading system prompt lose weight as tool output accumulates over a long conversation. The rules nudge re-states them periodically, riding in the same run as the real prompt.
 
@@ -49,7 +49,7 @@ How the request is built:
 - The request goes through Pi's model registry (`registry.streamSimple`, with a `completeSimple` fallback on older Pi builds) using request-time auth — the same path a real turn uses.
 - The model is told to reply with only `{"name": "…"}`; the name is parsed (tolerating a code fence or stray prose) and set via `pi.setSessionName()`.
 
-The rebuild reuses the model's **live context**: the whole conversation is the prefix and only the trailing instruction is new input, so it's a prefix-cache hit (fully realized on a local OpenAI-compatible server with a persistent KV cache; a cache-read discount on cloud providers). The name uses the `context: latest action` format; when a name already exists, the model refines it rather than inventing one.
+The rebuild reuses the model's **live context**: the whole conversation is the prefix and only the trailing instruction is new input, so it's a prefix-cache hit (fully realized on a local OpenAI-compatible server with a persistent KV cache; a cache-read discount on cloud providers). The name is one plain noun phrase, an umbrella title with no colon and no label prefix. The model rewrites it as the work moves, and refines an existing name rather than inventing one.
 
 An in-flight rename is aborted by a new user message, a restart, or a model change.
 
